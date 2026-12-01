@@ -28,6 +28,7 @@ _AUDITED_COLLECTIONS = (
     ("interview", "interview"),
     ("interviews", "interview"),
     ("candidates", "candidate"),
+    ("candidate", "candidate"),
     ("candidate-invitations", "candidate_invitation"),
     ("recruitment-campaigns", "recruitment_campaign"),
     ("recruitment-campaign-executions", "recruitment_campaign_execution"),
@@ -213,5 +214,12 @@ def _resource_from_path(path: str) -> tuple[str, str]:
         if collection in parts:
             index = parts.index(collection)
             resource_id = parts[index + 1][:128] if len(parts) > index + 1 else "collection"
+            if collection == "candidate" and resource_id in {
+                "applications",
+                "recruitment-campaigns",
+                "availability-requests",
+                "interview-schedules",
+            }:
+                resource_id = "collection"
             return resource_type, resource_id
     return "unknown", "collection"

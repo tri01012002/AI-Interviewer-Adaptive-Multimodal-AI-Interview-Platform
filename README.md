@@ -135,7 +135,7 @@ To run the API with local dependencies and no AI credentials:
 docker compose up -d redis
 $env:LLM_PROVIDER = "none"
 $env:EMBEDDING_PROVIDER = "none"
-python -m uvicorn apps.api.main:app --host 127.0.0.1 --port 8000
+python -m uvicorn apps.api.main:app --host 127.0.0.1 --port 8000 --no-access-log
 ```
 
 Alternatively, `docker compose up -d postgres redis api` starts the API using the same

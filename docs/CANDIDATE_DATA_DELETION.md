@@ -29,6 +29,9 @@ retention period or a legal basis; those need product-owner/legal approval
   not ended yet; cancel it first), `interview_turn_in_progress`, or
   `legal_hold` (the candidate is under legal hold; see below).
 - Repeating a finished erasure returns `200` with `already_erased: true`.
+- `DELETE /api/v1/candidates/{candidate_id}` does not hard-delete tombstones
+  and returns `405` (`candidate_hard_delete_unsupported`). Use the
+  `/personal-data` endpoint for erasure.
 
 Response fields: `candidate_id`, `status`, `already_erased`, `retryable`,
 `pending_file_count`, `scope_version`, `redacted_records` (row counts per table).
@@ -111,7 +114,8 @@ clears the reason.
 | `candidate_communication_events` | delivery metadata only | kept |
 | `candidate_availability_requests` | campaign-proposed windows | open requests cancelled |
 | `candidate_availability_responses` | candidate's availability windows | `windows_json` set to `[]` |
-| `interview_schedules`, reservations, events | interviewer time slots | kept (erasure blocked while a slot is pending or still in the future) |
+| `interview_schedules`, reservations, events | interviewer time slots; cancellation reason may contain free text | schedule metadata retained; cancellation reasons redacted, while erasure is blocked for pending or future confirmed slots |
+| `interview_schedule_notification_outbox` | scheduling event and recipient role references; payload is empty | pending intents suppressed; payload reset to `{}` |
 | `interviews` | state_json (history, answers, evidence), current_question | state reduced to non-text keys, marked `personal_data_erased`, status `completed`; question `[erased]` |
 | `interview_turns` | candidate_answer | `[erased]` |
 | `interview_questions` | generated question text (may echo answers) | `[erased]` |

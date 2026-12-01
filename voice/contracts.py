@@ -1,8 +1,11 @@
 """Typed voice protocol contracts."""
 from __future__ import annotations
+
 from enum import StrEnum
 from typing import Literal
-from pydantic import BaseModel, Field
+
+from pydantic import BaseModel, Field, model_validator
+
 
 class VoiceEventType(StrEnum):
     SESSION_START = "session.start"
@@ -22,16 +25,19 @@ class VoiceErrorCode(StrEnum):
     STT_TIMEOUT = "STT_TIMEOUT"
     STT_RATE_LIMITED = "STT_RATE_LIMITED"
     STT_AUTH_ERROR = "STT_AUTH_ERROR"
+    STT_UNAVAILABLE = "STT_UNAVAILABLE"
     TURN_COMMIT_FAILED = "TURN_COMMIT_FAILED"
     TTS_ERROR = "TTS_PROVIDER_ERROR"
     TTS_TIMEOUT = "TTS_TIMEOUT"
     TTS_RATE_LIMITED = "TTS_RATE_LIMITED"
+    TTS_UNAVAILABLE = "TTS_UNAVAILABLE"
     PROTOCOL_ERROR = "VOICE_PROTOCOL_ERROR"
     SESSION_ERROR = "VOICE_SESSION_ERROR"
     # Retryable: the server's bounded answer-processing capacity is exhausted.
     BUSY = "VOICE_BUSY"
     # The session already has an answer in flight; per-session turns are ordered.
     TURN_IN_PROGRESS = "VOICE_TURN_IN_PROGRESS"
+    RATE_LIMITED = "VOICE_RATE_LIMITED"
 
 class ClientVoiceEvent(BaseModel):
     type: VoiceEventType
@@ -41,10 +47,25 @@ class ClientVoiceEvent(BaseModel):
     timestamp: int | None = None
 
     @classmethod
-    def parse_json(cls, payload: str, max_bytes: int) -> "ClientVoiceEvent":
+    def parse_json(cls, payload: str, max_bytes: int) -> ClientVoiceEvent:
         if len(payload.encode("utf-8")) > max_bytes:
             raise ValueError("voice message exceeds configured size")
         return cls.model_validate_json(payload)
+
+class TranscriptSegment(BaseModel):
+    """Provider-supplied word timing; no timing is invented when absent."""
+
+    text: str = Field(min_length=1, max_length=256)
+    start_ms: int = Field(ge=0)
+    end_ms: int = Field(ge=0)
+    confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+
+    @model_validator(mode="after")
+    def timestamps_are_ordered(self) -> TranscriptSegment:
+        if self.end_ms < self.start_ms:
+            raise ValueError("transcript segment end must not precede its start")
+        return self
+
 
 class VoiceServerEvent(BaseModel):
     type: str
@@ -58,15 +79,17 @@ class VoiceServerEvent(BaseModel):
     timestamp: int | None = None
     provider: str | None = None
     model: str | None = None
-    confidence: float | None = None
+    confidence: float | None = Field(default=None, ge=0.0, le=1.0)
     retryable: bool | None = None
+    segments: list[TranscriptSegment] | None = None
 
 class STTEvent(BaseModel):
     utterance_id: str
     text: str
     is_final: bool = False
-    confidence: float | None = None
+    confidence: float | None = Field(default=None, ge=0.0, le=1.0)
     timestamp: int | None = None
+    segments: list[TranscriptSegment] = Field(default_factory=list, max_length=12_000)
 
 class AudioFormat(BaseModel):
     encoding: Literal["pcm_s16le"] = "pcm_s16le"

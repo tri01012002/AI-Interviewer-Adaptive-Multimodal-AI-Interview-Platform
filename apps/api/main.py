@@ -17,6 +17,7 @@ from starlette.requests import Request
 
 from apps.api.middleware.request_context import REQUEST_ID_HEADER, RequestContextMiddleware
 from config import settings
+from config.production import validate_production_configuration
 from infrastructure.redis_store import RedisClient
 from services.database import engine, init_db
 from services.support_access_audit import audit_platform_support_access
@@ -38,17 +39,11 @@ def ensure_dev_admin_bootstrap() -> None:
 
 
 def validate_production_security() -> None:
-    if settings.ENVIRONMENT != "production":
-        return
-    if (
-        settings.SECRET_KEY == "your-secret-key-change-in-production"
-        or len(settings.SECRET_KEY) < 32
-    ):
+    validate_production_configuration(settings)
+    if settings.ENVIRONMENT == "production" and settings.API_WORKERS != 1:
         raise RuntimeError(
-            "Production requires an explicitly configured SECRET_KEY of at least 32 characters"
+            "Production supports one API worker per container; scale with API replicas"
         )
-    if settings.ENABLE_DEV_ADMIN_BOOTSTRAP:
-        raise RuntimeError("ENABLE_DEV_ADMIN_BOOTSTRAP must be disabled in production")
 
 
 @asynccontextmanager
@@ -91,8 +86,10 @@ app = FastAPI(
 )
 
 from apps.api.v1.routes.recruitment_campaigns import router as recruitment_campaigns_router
+from apps.api.v1.routes.rag_documents import router as rag_documents_router
 
 app.include_router(recruitment_campaigns_router, prefix="/api/v1")
+app.include_router(rag_documents_router, prefix="/api/v1")
 
 # ==========================================
 # Middleware
@@ -195,6 +192,27 @@ async def health_ready():
     return JSONResponse(
         status_code=status.HTTP_200_OK if ready else status.HTTP_503_SERVICE_UNAVAILABLE,
         content={"ready": ready, "checks": checks},
+    )
+
+
+@app.get("/health/worker/ready", tags=["Health"])
+async def health_worker_ready():
+    """Readiness probe for the separate campaign worker process."""
+    started = time.perf_counter()
+    try:
+        from services.recruitment_campaign_worker import worker_status
+
+        ready = bool(worker_status()["ready"])
+    except Exception as exc:
+        ready = False
+        logger.warning(
+            "Campaign worker readiness check failed",
+            extra={"failure_type": type(exc).__name__},
+        )
+    _record_dependency("campaign_worker", ready, started)
+    return JSONResponse(
+        status_code=status.HTTP_200_OK if ready else status.HTTP_503_SERVICE_UNAVAILABLE,
+        content={"ready": ready, "checks": {"campaign_worker": ready}},
     )
 
 

@@ -4,9 +4,13 @@ from __future__ import annotations
 
 
 class STTService:
-    """Adapter interface for integrating an external STT model later."""
+    """Unconfigured legacy adapter; the WebSocket provider path is authoritative."""
 
     async def transcribe(self, audio_bytes: bytes) -> str:
         if not audio_bytes:
-            return ""
-        return "Transcription via STT provider is not configured in this deployment."
+            from voice.real_providers import STTProviderError
+
+            raise STTProviderError("INVALID_AUDIO", "Audio is empty.")
+        from voice.real_providers import STTProviderError
+
+        raise STTProviderError("STT_UNAVAILABLE", "Speech-to-text is not configured.")

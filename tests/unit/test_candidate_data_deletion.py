@@ -28,7 +28,11 @@ from services.database import (
     CandidateInvitationRecord,
     CandidateRecord,
     CandidateScreeningRecord,
+    InterviewCriterionAssessmentRecord,
     InterviewRecord,
+    InterviewScheduleEventRecord,
+    InterviewScheduleNotificationOutboxRecord,
+    InterviewScheduleRecord,
     InterviewTurnRecord,
     OrganizationMembershipRecord,
     RecruitmentApplicationRecord,
@@ -42,6 +46,10 @@ from tests.unit.tenant_test_utils import (
     tenant_headers,
 )
 from tests.unit.test_campaign_lifecycle import _setup_offline_env
+from tests.unit.test_interview_scheduling import (
+    _full_schedule_flow,
+    _future_local_slots,
+)
 from tests.unit.test_recruitment_candidate_intake import (
     create_approved_campaign,
     make_docx,
@@ -100,6 +108,17 @@ def _make_candidate(client: TestClient) -> ErasableCandidate:
     application_id = uploaded.json()["id"]
     processed = CandidateApplicationService.process_dispatched(application_id)
     assert processed is not None and processed.status == "needs_review"
+    with SessionLocal.begin() as session:
+        assessment = session.execute(
+            select(CandidateCriterionAssessmentRecord).where(
+                CandidateCriterionAssessmentRecord.screening_id
+                == select(CandidateScreeningRecord.id).where(
+                    CandidateScreeningRecord.application_id == application_id
+                ).scalar_subquery()
+            )
+        ).scalars().first()
+        assert assessment is not None
+        assessment.score = 4.0
 
     interview_id = start_interview(client, tenant, candidate_id)["interview_id"]
     answered = client.post(
@@ -111,6 +130,16 @@ def _make_candidate(client: TestClient) -> ErasableCandidate:
         headers=tenant_headers(candidate_headers, tenant.organization_id),
     )
     assert answered.status_code == 200, answered.text
+    with SessionLocal.begin() as session:
+        interview_criterion = session.execute(
+            select(InterviewCriterionAssessmentRecord).where(
+                InterviewCriterionAssessmentRecord.interview_id == interview_id
+            )
+        ).scalar_one()
+        interview_criterion.reviewed_status = "meets"
+        interview_criterion.review_reason = f"Contains {marker}"
+        interview_criterion.reviewed_by_user_id = tenant.recruiter["id"]
+        interview_criterion.reviewed_at = datetime.now(UTC)
 
     now = datetime.now(UTC)
     communication_id = str(uuid4())
@@ -227,6 +256,15 @@ def test_org_admin_erases_personal_data_files_and_free_text(
     data = _make_candidate(client)
     assert (offline / data.storage_key).is_file()
     tenant = data.tenant
+    with SessionLocal.begin() as session:
+        turn = session.execute(
+            select(InterviewTurnRecord).where(
+                InterviewTurnRecord.interview_id == data.interview_id
+            )
+        ).scalar_one()
+        turn.transcript_segments_json = json.dumps(
+            [{"text": "synthetic PII marker", "start_ms": 10, "end_ms": 30}]
+        )
 
     response = client.delete(
         _endpoint(data.candidate_id),
@@ -273,6 +311,9 @@ def test_org_admin_erases_personal_data_files_and_free_text(
                 CandidateScreeningRecord.application_id == data.application_id
             )
         ).scalar_one()
+        screening = session.get(CandidateScreeningRecord, screening_id)
+        screening_snapshot = json.loads(screening.rubric_snapshot_json)
+        assert "input_fingerprint" not in screening_snapshot
         assessments = session.execute(
             select(CandidateCriterionAssessmentRecord).where(
                 CandidateCriterionAssessmentRecord.screening_id == screening_id
@@ -287,6 +328,16 @@ def test_org_admin_erases_personal_data_files_and_free_text(
             )
         ).scalar_one()
         assert turn.candidate_answer == ERASED_TEXT
+        assert turn.transcript_segments_json is None
+        interview_criteria = session.execute(
+            select(InterviewCriterionAssessmentRecord).where(
+                InterviewCriterionAssessmentRecord.interview_id == data.interview_id
+            )
+        ).scalars().all()
+        assert interview_criteria
+        assert all(item.evidence_json == "[]" for item in interview_criteria)
+        assert all(item.explanation == ERASED_TEXT for item in interview_criteria)
+        assert all(item.review_reason == ERASED_TEXT for item in interview_criteria)
         interview = session.get(InterviewRecord, data.interview_id)
         state = json.loads(interview.state_json)
         assert state["personal_data_erased"] is True
@@ -345,6 +396,123 @@ def test_recruiter_candidate_and_platform_support_are_denied(
         assert response.status_code == 403, response.text
 
     _assert_untouched(data)
+
+
+def test_hard_delete_route_is_explicitly_unsupported(client: TestClient, offline: Path):
+    data = _make_candidate(client)
+    response = client.delete(
+        f"/api/v1/candidates/{data.candidate_id}",
+        headers=tenant_headers(
+            data.tenant.org_admin_headers, data.tenant.organization_id
+        ),
+    )
+
+    assert response.status_code == 405
+    assert response.headers["allow"] == "GET, PATCH"
+    assert response.json()["detail"]["code"] == "candidate_hard_delete_unsupported"
+    _assert_untouched(data)
+
+
+def test_erasure_redacts_free_text_in_schedule_cancellation_history(
+    client: TestClient, offline: Path
+):
+    data = _make_candidate(client)
+    with SessionLocal() as session:
+        campaign_id = session.execute(
+            select(RecruitmentApplicationRecord.campaign_id).where(
+                RecruitmentApplicationRecord.id == data.application_id
+            )
+        ).scalar_one()
+    _, pending = _full_schedule_flow(
+        client,
+        data.tenant,
+        data.candidate_headers,
+        campaign_id,
+        data.application_id,
+        starts=_future_local_slots(),
+        key=f"erasure-schedule-{uuid4().hex}",
+    )
+    cancelled = client.post(
+        f"/api/v1/interview-schedules/{pending['id']}/cancel",
+        json={"expected_version": pending["version"], "reason": data.marker},
+        headers=tenant_headers(
+            data.tenant.recruiter_headers, data.tenant.organization_id
+        ),
+    )
+    assert cancelled.status_code == 200, cancelled.text
+
+    erased = client.delete(
+        _endpoint(data.candidate_id),
+        headers=tenant_headers(
+            data.tenant.org_admin_headers, data.tenant.organization_id
+        ),
+    )
+    assert erased.status_code == 200, erased.text
+
+    schedule_view = client.get(
+        f"/api/v1/interview-schedules/{pending['id']}",
+        headers=tenant_headers(
+            data.tenant.recruiter_headers, data.tenant.organization_id
+        ),
+    )
+    assert schedule_view.status_code == 200, schedule_view.text
+    assert data.marker not in schedule_view.text
+    assert schedule_view.json()["cancellation_reason"] == ERASED_TEXT
+    with SessionLocal() as session:
+        schedule = session.get(InterviewScheduleRecord, pending["id"])
+        events = session.execute(
+            select(InterviewScheduleEventRecord).where(
+                InterviewScheduleEventRecord.schedule_id == pending["id"]
+            )
+        ).scalars()
+        notifications = session.execute(
+            select(InterviewScheduleNotificationOutboxRecord).where(
+                InterviewScheduleNotificationOutboxRecord.schedule_id == pending["id"]
+            )
+        ).scalars()
+        assert schedule.cancellation_reason == ERASED_TEXT
+        assert all(data.marker not in event.details_json for event in events)
+        assert notifications
+        assert all(
+            notification.status == "suppressed_erased"
+            and notification.payload_json == "{}"
+            for notification in notifications
+        )
+    assert _database_contains(data.marker) == []
+
+
+def test_erased_candidate_cannot_be_read_or_restored_by_recruiter(
+    client: TestClient, offline: Path
+):
+    data = _make_candidate(client)
+    admin_headers = tenant_headers(
+        data.tenant.org_admin_headers, data.tenant.organization_id
+    )
+    recruiter_headers = tenant_headers(
+        data.tenant.recruiter_headers, data.tenant.organization_id
+    )
+
+    erased = client.delete(_endpoint(data.candidate_id), headers=admin_headers)
+    assert erased.status_code == 200, erased.text
+
+    fetched = client.get(
+        f"/api/v1/candidates/{data.candidate_id}", headers=recruiter_headers
+    )
+    updated = client.patch(
+        f"/api/v1/candidates/{data.candidate_id}",
+        json={"name": "Restored Synthetic Person", "phone": "+15555550123"},
+        headers=recruiter_headers,
+    )
+    listed = client.get("/api/v1/candidates", headers=recruiter_headers)
+
+    assert fetched.status_code == 404
+    assert updated.status_code == 404
+    assert all(item["id"] != data.candidate_id for item in listed.json())
+    with SessionLocal() as session:
+        candidate = session.get(CandidateRecord, data.candidate_id)
+        assert candidate.name == ERASED_TEXT
+        assert candidate.email == erased_candidate_email(data.candidate_id)
+        assert candidate.phone is None
 
 
 def test_other_organization_admin_gets_not_found_and_data_is_untouched(
@@ -409,6 +577,13 @@ def test_file_deletion_failure_is_reported_pending_and_retry_completes(
     assert failed.json()["retryable"] is True
     assert failed.json()["pending_file_count"] == 1
     assert (offline / data.storage_key).is_file()
+    inaccessible_cv = client.get(
+        f"/api/v1/recruitment-applications/{data.application_id}/cv",
+        headers=tenant_headers(
+            data.tenant.recruiter_headers, data.tenant.organization_id
+        ),
+    )
+    assert inaccessible_cv.status_code == 404
     with SessionLocal() as session:
         document = session.execute(
             select(CandidateCVDocumentRecord).where(

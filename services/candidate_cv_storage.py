@@ -29,7 +29,7 @@ class CandidateCVStorage:
 
     @classmethod
     def write(cls, content: bytes, extension: str) -> str:
-        if extension not in {".pdf", ".docx"}:
+        if extension not in {".pdf", ".docx", ".txt", ".png", ".jpg", ".jpeg"}:
             raise ValueError("Unsupported CV storage extension")
         storage_key = f"{uuid4().hex}{extension}"
         destination = cls._root() / storage_key
@@ -46,8 +46,8 @@ class CandidateCVStorage:
 
     @classmethod
     def read(cls, storage_key: str) -> bytes:
-        if Path(storage_key).name != storage_key or not storage_key.endswith(
-            (".pdf", ".docx")
+        if Path(storage_key).name != storage_key or not storage_key.lower().endswith(
+            (".pdf", ".docx", ".txt", ".png", ".jpg", ".jpeg")
         ):
             raise OSError("Invalid private CV storage key")
         path = cls._root() / storage_key

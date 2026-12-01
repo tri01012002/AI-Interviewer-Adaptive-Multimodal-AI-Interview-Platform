@@ -29,7 +29,27 @@ def test_bm25_retrieves_exact_technical_terminology():
     assert results[0].lexical_score > 0
 
 
-def test_dense_retrieval_uses_embedding_vectors_not_substring_lookup():
+def test_bm25_retains_exact_match_when_corpus_is_too_small_for_positive_idf():
+    document = DocumentChunk(
+        "single-doc",
+        "chunk",
+        "Use bounded queues to apply backpressure.",
+        scope="global",
+        scope_approval_reference=DEMO_CORPUS_GLOBAL_APPROVAL_REFERENCE,
+    )
+
+    results = BM25Retriever().retrieve(
+        "bounded queues and backpressure",
+        [document],
+        RetrievalFilters(include_global=True),
+        3,
+    )
+
+    assert [result.chunk.document_id for result in results] == ["single-doc"]
+
+
+def test_dense_retrieval_uses_embedding_vectors_not_substring_lookup(monkeypatch):
+    monkeypatch.setattr("rag.service.settings.VECTOR_SIMILARITY_THRESHOLD", 0.5)
     provider = HashEmbeddingProvider()
     results = DenseRetriever(provider).retrieve(
         "distributed cache", DOCUMENTS, RetrievalFilters(include_global=True), 2
@@ -69,12 +89,13 @@ def test_global_retrieval_rejects_unapproved_reference():
     assert result.fallback_reason == "empty_filtered_corpus"
 
 
-def test_hybrid_fusion_deduplicates_dense_and_lexical_candidates():
+def test_hybrid_fusion_deduplicates_dense_and_lexical_candidates(monkeypatch):
+    monkeypatch.setattr("rag.service.settings.VECTOR_SIMILARITY_THRESHOLD", 0.3)
     result = HybridRetriever(DOCUMENTS, dense=DenseRetriever(HashEmbeddingProvider())).retrieve(
         "Redis", RetrievalFilters(include_global=True), top_k=3
     )
 
-    assert result.dense_count == 3
+    assert result.dense_count == 2
     assert result.lexical_count == 2
     assert len({item.chunk.chunk_id for item in result.chunks}) == len(result.chunks)
     assert result.reranked is True

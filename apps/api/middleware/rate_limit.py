@@ -4,6 +4,8 @@ Attach with ``dependencies=[Depends(...)]`` on a route:
 
 * ``interview_answer_rate_limit`` - POST /interview/{id}/answer (LLM cost),
   keyed by authenticated actor id, ``RATE_LIMIT_ANSWER_PER_MINUTE``.
+* ``voice_answer`` - each authenticated voice ``audio.end`` event, keyed by actor id,
+  ``VOICE_RATE_LIMIT``.
 * ``cv_upload_rate_limit`` - POST /recruitment-campaigns/{id}/applications/cv,
   keyed by authenticated actor id, ``RATE_LIMIT_CV_UPLOAD_PER_MINUTE``.
 * ``login_rate_limit`` - POST /auth/login, keyed by client IP,
@@ -106,7 +108,19 @@ class EndpointRateLimiter:
             return self._unavailable(scope_name)
         try:
             backend = self._current_backend()
-            return backend.hit(f"{scope_name}:{identity}", limit, RATE_LIMIT_WINDOW_SECONDS)
+            started = time.perf_counter()
+            is_redis = isinstance(backend, RedisFixedWindowCounter)
+            try:
+                decision = backend.hit(
+                    f"{scope_name}:{identity}", limit, RATE_LIMIT_WINDOW_SECONDS
+                )
+            except Exception:
+                if is_redis:
+                    self._record_redis_rate_limit("error", started)
+                raise
+            if is_redis:
+                self._record_redis_rate_limit("success", started)
+            return decision
         except Exception as exc:
             self._unavailable_until = time.monotonic() + settings.RATE_LIMIT_BACKEND_RETRY_SECONDS
             logger.warning(
@@ -119,6 +133,16 @@ class EndpointRateLimiter:
                 },
             )
             return self._unavailable(scope_name)
+
+    @staticmethod
+    def _record_redis_rate_limit(outcome: str, started: float) -> None:
+        labels = {"operation": "rate_limit", "outcome": outcome}
+        metrics.inc("redis_operations_total", labels)
+        metrics.observe(
+            "redis_operation_duration_seconds", time.perf_counter() - started, labels
+        )
+        if outcome == "error":
+            metrics.inc("redis_failures_total", {"operation": "rate_limit"})
 
     @staticmethod
     def _unavailable(scope_name: str) -> None:

@@ -23,6 +23,12 @@ from voice.real_providers import (
 from voice.session import AnswerRunner, VoiceSessionService
 
 SAFETY_SECONDS = 10.0
+
+
+def make_voice_session(*args, **kwargs):
+    kwargs.setdefault("stt", FakeSTTProvider())
+    kwargs.setdefault("tts", FakeTTSProvider())
+    return VoiceSessionService(*args, **kwargs)
 SENTINEL_TTS_KEY = "sentinel-tts-key-7d1e"
 
 
@@ -77,7 +83,7 @@ async def wait_for_thread_event(event: threading.Event, timeout: float = 5.0) ->
         await asyncio.sleep(0.01)
 
 
-async def start_utterance(session: VoiceSessionService, utterance_id: str, audio: bytes = b"pcm-audio") -> None:
+async def start_utterance(session: VoiceSessionService, utterance_id: str, audio: bytes = b"\x00\x00\x00\x00") -> None:
     await session.handle("interview-1", ev(VoiceEventType.AUDIO_START, utterance_id))
     await session.handle("interview-1", ev(VoiceEventType.AUDIO_CHUNK, utterance_id, audio))
 
@@ -96,8 +102,8 @@ def test_second_session_stays_responsive_while_first_submit_blocks():
     async def scenario():
         blocking = BlockingInterviewService()
         runner = AnswerRunner(max_workers=2, acquire_timeout=1.0)
-        first = VoiceSessionService(blocking, "user-1", "candidate", answer_runner=runner)
-        second = VoiceSessionService(FakeInterviewService(), "user-2", "candidate", answer_runner=runner)
+        first = make_voice_session(blocking, "user-1", "candidate", answer_runner=runner)
+        second = make_voice_session(FakeInterviewService(), "user-2", "candidate", answer_runner=runner)
         await start_utterance(first, "utt-a")
         first_task = asyncio.create_task(first.handle("interview-1", ev(VoiceEventType.AUDIO_END, "utt-a")))
         await wait_for_thread_event(blocking.entered)
@@ -129,7 +135,7 @@ def test_second_session_stays_responsive_while_first_submit_blocks():
 def test_second_audio_end_in_same_session_is_rejected_while_in_flight():
     async def scenario():
         blocking = BlockingInterviewService()
-        session = VoiceSessionService(blocking, "user-1", "candidate", answer_runner=AnswerRunner(2, 1.0))
+        session = make_voice_session(blocking, "user-1", "candidate", answer_runner=AnswerRunner(2, 1.0))
         await start_utterance(session, "utt-1")
         first = asyncio.create_task(session.handle("interview-1", ev(VoiceEventType.AUDIO_END, "utt-1")))
         await wait_for_thread_event(blocking.entered)
@@ -156,9 +162,9 @@ def test_exhausted_answer_capacity_returns_retryable_busy_error():
     async def scenario():
         blocking = BlockingInterviewService()
         runner = AnswerRunner(max_workers=1, acquire_timeout=0.05)
-        first = VoiceSessionService(blocking, "user-1", "candidate", answer_runner=runner)
+        first = make_voice_session(blocking, "user-1", "candidate", answer_runner=runner)
         other_service = FakeInterviewService()
-        second = VoiceSessionService(other_service, "user-2", "candidate", answer_runner=runner)
+        second = make_voice_session(other_service, "user-2", "candidate", answer_runner=runner)
         await start_utterance(first, "utt-a")
         first_task = asyncio.create_task(first.handle("interview-1", ev(VoiceEventType.AUDIO_END, "utt-a")))
         await wait_for_thread_event(blocking.entered)
@@ -183,7 +189,7 @@ def test_cancel_during_submit_discards_result_safely_and_retry_is_idempotent():
     async def scenario():
         blocking = BlockingInterviewService()
         runner = AnswerRunner(max_workers=1, acquire_timeout=1.0)
-        session = VoiceSessionService(blocking, "user-1", "candidate", answer_runner=runner)
+        session = make_voice_session(blocking, "user-1", "candidate", answer_runner=runner)
         await start_utterance(session, "utt-1")
         task = asyncio.create_task(session.handle("interview-1", ev(VoiceEventType.AUDIO_END, "utt-1")))
         await wait_for_thread_event(blocking.entered)
@@ -215,7 +221,7 @@ def test_concurrent_sessions_each_commit_their_own_turn():
     async def scenario():
         service = FakeInterviewService()
         runner = AnswerRunner(max_workers=3, acquire_timeout=2.0)
-        sessions = [VoiceSessionService(service, f"user-{i}", "candidate", answer_runner=runner) for i in range(6)]
+        sessions = [make_voice_session(service, f"user-{i}", "candidate", answer_runner=runner) for i in range(6)]
         for index, session in enumerate(sessions):
             await start_utterance(session, f"utt-{index}")
         results = await asyncio.gather(*(
@@ -267,7 +273,7 @@ class GatedTTS:
 def test_tts_chunks_are_delivered_before_provider_finishes():
     async def scenario():
         tts = GatedTTS()
-        session = VoiceSessionService(FakeInterviewService(), "user-1", "candidate", tts=tts, answer_runner=AnswerRunner(1, 1.0))
+        session = make_voice_session(FakeInterviewService(), "user-1", "candidate", tts=tts, answer_runner=AnswerRunner(1, 1.0))
         await start_utterance(session, "utt-1")
         received = []
         stream = session.stream_events("interview-1", ev(VoiceEventType.AUDIO_END, "utt-1"))
@@ -294,7 +300,7 @@ def test_tts_error_after_chunks_yields_single_error_without_duplicates():
     async def scenario():
         tts = GatedTTS(fail_with=TTSProviderError("TTS_RATE_LIMITED", "limit"))
         tts.gate.set()
-        session = VoiceSessionService(FakeInterviewService(), "user-1", "candidate", tts=tts, answer_runner=AnswerRunner(1, 1.0))
+        session = make_voice_session(FakeInterviewService(), "user-1", "candidate", tts=tts, answer_runner=AnswerRunner(1, 1.0))
         await start_utterance(session, "utt-1")
         events = await session.handle("interview-1", ev(VoiceEventType.AUDIO_END, "utt-1"))
         types = [e.type for e in events]
@@ -310,7 +316,7 @@ def test_tts_error_after_chunks_yields_single_error_without_duplicates():
 def test_cancellation_during_tts_streaming_stops_provider():
     async def scenario():
         tts = GatedTTS()
-        session = VoiceSessionService(FakeInterviewService(), "user-1", "candidate", tts=tts, answer_runner=AnswerRunner(1, 1.0))
+        session = make_voice_session(FakeInterviewService(), "user-1", "candidate", tts=tts, answer_runner=AnswerRunner(1, 1.0))
         await start_utterance(session, "utt-1")
         first_chunk = asyncio.Event()
         received = []
@@ -339,7 +345,7 @@ def test_cancellation_during_tts_streaming_stops_provider():
 def test_consumer_closing_stream_early_finalizes_provider_generators():
     async def scenario():
         tts = GatedTTS()
-        session = VoiceSessionService(FakeInterviewService(), "user-1", "candidate", tts=tts, answer_runner=AnswerRunner(1, 1.0))
+        session = make_voice_session(FakeInterviewService(), "user-1", "candidate", tts=tts, answer_runner=AnswerRunner(1, 1.0))
         await start_utterance(session, "utt-1")
         stream = session.stream_events("interview-1", ev(VoiceEventType.AUDIO_END, "utt-1"))
         async for event in stream:
@@ -392,7 +398,7 @@ def test_cancellation_during_stt_releases_everything():
     async def scenario():
         stt = HangingSTT()
         service = FakeInterviewService()
-        session = VoiceSessionService(service, "user-1", "candidate", stt=stt, answer_runner=AnswerRunner(1, 1.0))
+        session = make_voice_session(service, "user-1", "candidate", stt=stt, answer_runner=AnswerRunner(1, 1.0))
         await start_utterance(session, "utt-1")
         task = asyncio.create_task(session.handle("interview-1", ev(VoiceEventType.AUDIO_END, "utt-1")))
         await asyncio.wait_for(stt.entered.wait(), timeout=2.0)
@@ -428,7 +434,7 @@ def test_stt_provider_timeout_and_exception_become_structured_errors(error, code
     async def scenario():
         stt = FailingSTT()
         service = FakeInterviewService()
-        session = VoiceSessionService(service, "user-1", "candidate", stt=stt, answer_runner=AnswerRunner(1, 1.0))
+        session = make_voice_session(service, "user-1", "candidate", stt=stt, answer_runner=AnswerRunner(1, 1.0))
         await start_utterance(session, "utt-1")
         events = await session.handle("interview-1", ev(VoiceEventType.AUDIO_END, "utt-1"))
         assert [e.code for e in events] == [code]
@@ -451,7 +457,7 @@ def test_tts_provider_timeout_maps_to_tts_timeout():
             return None
 
     async def scenario():
-        session = VoiceSessionService(FakeInterviewService(), "user-1", "candidate", tts=TimeoutTTS(), answer_runner=AnswerRunner(1, 1.0))
+        session = make_voice_session(FakeInterviewService(), "user-1", "candidate", tts=TimeoutTTS(), answer_runner=AnswerRunner(1, 1.0))
         await start_utterance(session, "utt-1")
         events = await session.handle("interview-1", ev(VoiceEventType.AUDIO_END, "utt-1"))
         assert events[1].type == "interview.question"
@@ -465,9 +471,12 @@ def test_repeated_utterance_lifecycle_never_reuses_stale_audio():
     async def scenario():
         stt = RecordingSTT()
         service = FakeInterviewService()
-        session = VoiceSessionService(service, "user-1", "candidate", stt=stt, answer_runner=AnswerRunner(1, 1.0))
-        await start_utterance(session, "utt-1", b"stale-audio")
-        assert bytes(stt.audio["utt-1"]) == b"stale-audio"
+        session = make_voice_session(service, "user-1", "candidate", stt=stt, answer_runner=AnswerRunner(1, 1.0))
+        stale_audio = b"\x01\x00" * 6
+        fresh_audio = b"\x02\x00" * 3
+        next_audio = b"\x03\x00" * 2
+        await start_utterance(session, "utt-1", stale_audio)
+        assert bytes(stt.audio["utt-1"]) == stale_audio
 
         await session.handle("interview-1", ev(VoiceEventType.UTTERANCE_CANCEL, "utt-1"))
         assert "utt-1" not in session.buffers
@@ -480,16 +489,16 @@ def test_repeated_utterance_lifecycle_never_reuses_stale_audio():
         await session.handle("interview-1", ev(VoiceEventType.UTTERANCE_CANCEL, "utt-1"))
         await session.handle("interview-1", ev(VoiceEventType.UTTERANCE_CANCEL, "unknown"))
 
-        await start_utterance(session, "utt-1", b"fresh")
-        assert bytes(session.buffers["utt-1"]) == b"fresh"
-        assert bytes(stt.audio["utt-1"]) == b"fresh"
+        await start_utterance(session, "utt-1", fresh_audio)
+        assert bytes(session.buffers["utt-1"]) == fresh_audio
+        assert bytes(stt.audio["utt-1"]) == fresh_audio
         events = await session.handle("interview-1", ev(VoiceEventType.AUDIO_END, "utt-1"))
         assert events[-1].type == "tts.completed"
         assert len(service.calls) == 1
         assert session.buffers == {} and stt.audio == {}
 
         # A different utterance afterwards starts clean too.
-        await start_utterance(session, "utt-2", b"next")
+        await start_utterance(session, "utt-2", next_audio)
         await session.handle("interview-1", ev(VoiceEventType.AUDIO_END, "utt-2"))
         assert [c[2] for c in service.calls] == ["utt-1", "utt-2"]
         await session.close()
@@ -501,7 +510,7 @@ def test_close_is_idempotent_and_releases_all_resources():
     async def scenario():
         stt = RecordingSTT()
         runner = AnswerRunner(1, 1.0)
-        session = VoiceSessionService(FakeInterviewService(), "user-1", "candidate", stt=stt, answer_runner=runner)
+        session = make_voice_session(FakeInterviewService(), "user-1", "candidate", stt=stt, answer_runner=runner)
         await start_utterance(session, "utt-1")
         await start_utterance(session, "utt-2")
         await session.handle("interview-1", ev(VoiceEventType.UTTERANCE_CANCEL, "utt-2"))
@@ -531,7 +540,7 @@ def test_assemblyai_cancel_utterance_releases_provider_audio_offline():
         await provider.cancel_utterance("never-started")
         assert provider.sessions == {}
 
-        session = VoiceSessionService(FakeInterviewService(), "user-1", "candidate", stt=provider, answer_runner=AnswerRunner(1, 1.0))
+        session = make_voice_session(FakeInterviewService(), "user-1", "candidate", stt=provider, answer_runner=AnswerRunner(1, 1.0))
         await start_utterance(session, "utt-2")
         assert "utt-2" in provider.sessions
         await session.handle("interview-1", ev(VoiceEventType.UTTERANCE_CANCEL, "utt-2"))

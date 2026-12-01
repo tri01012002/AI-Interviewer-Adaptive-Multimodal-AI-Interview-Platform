@@ -3,22 +3,30 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import UTC, date, datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import HTTPException, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic_core import PydanticCustomError
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from services.candidate_screening import IncompatibleRubricError, assess_candidate_cv
 from services.database import (
+    CAMPAIGN_LIFECYCLE_WORKFLOW,
     AccessAuditRecord,
     CandidateAvailabilityRequestRecord,
+    CandidateCommunicationEventRecord,
     CandidateCommunicationRecord,
+    CandidateRecord,
+    CandidateScreeningRecord,
+    InterviewAssessmentRecord,
+    InterviewCriterionAssessmentRecord,
+    InterviewRecord,
     InterviewScheduleRecord,
+    InterviewTurnRecord,
     RecruitmentApplicationRecord,
     RecruitmentCampaignApprovalRecord,
     RecruitmentCampaignExecutionRecord,
@@ -261,6 +269,18 @@ class CampaignHiringOutcomeResponse(BaseModel):
     reason: str
 
 
+class CampaignLifecycleRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["pause", "resume", "cancel"]
+    idempotency_key: str = Field(
+        min_length=8,
+        max_length=128,
+        pattern=r"^[A-Za-z0-9._:-]+$",
+    )
+    reason: str | None = Field(default=None, max_length=2000)
+
+
 class CampaignWorkCounts(BaseModel):
     pending: int = 0
     in_progress: int = 0
@@ -279,6 +299,217 @@ class CampaignApplicationWorkflow(BaseModel):
     handoffs: dict[str, Any]
 
 
+class CampaignAnalytics(BaseModel):
+    application_count: int
+    application_status_counts: dict[str, int]
+    screening_status_counts: dict[str, int]
+    interview_count: int
+    interview_status_counts: dict[str, int]
+    completed_interviews: int
+    interview_completion_rate: float | None
+    interview_completion_denominator: int
+    evaluation_complete_interviews: int
+    evaluation_completion_rate: float | None
+    evaluation_completion_denominator: int
+    hiring_outcome_counts: dict[str, int]
+
+
+def _campaign_applications(session, campaign: RecruitmentCampaignRecord):
+    applications = list(
+        session.execute(
+            select(RecruitmentApplicationRecord).where(
+                RecruitmentApplicationRecord.organization_id
+                == campaign.organization_id,
+                RecruitmentApplicationRecord.campaign_id == campaign.id,
+                or_(
+                    RecruitmentApplicationRecord.failure_code.is_(None),
+                    RecruitmentApplicationRecord.failure_code
+                    != "candidate_data_erased",
+                ),
+            )
+        ).scalars()
+    )
+    application_ids = [item.id for item in applications]
+    application_status_counts: dict[str, int] = {}
+    screening_status_counts = {
+        "unavailable": 0,
+        "awaiting_review": 0,
+        "reviewed": 0,
+    }
+    for application in applications:
+        application_status_counts[application.status] = (
+            application_status_counts.get(application.status, 0) + 1
+        )
+
+    screenings = []
+    if application_ids:
+        screenings = list(
+            session.execute(
+                select(CandidateScreeningRecord).where(
+                    CandidateScreeningRecord.organization_id
+                    == campaign.organization_id,
+                    CandidateScreeningRecord.application_id.in_(application_ids),
+                )
+            ).scalars()
+        )
+    screening_by_application = {item.application_id: item for item in screenings}
+    for application in applications:
+        if application.id not in screening_by_application:
+            bucket = "unavailable"
+        elif application.review_status == "reviewed":
+            bucket = "reviewed"
+        else:
+            bucket = "awaiting_review"
+        screening_status_counts[bucket] += 1
+    return applications, application_status_counts, screening_status_counts
+
+
+def _campaign_interview_analytics(
+    session,
+    campaign: RecruitmentCampaignRecord,
+    application_ids: list[str],
+):
+    interviews = []
+    if application_ids:
+        interviews = list(
+            session.execute(
+                select(InterviewRecord).where(
+                    InterviewRecord.organization_id == campaign.organization_id,
+                    InterviewRecord.campaign_id == campaign.id,
+                    InterviewRecord.application_id.in_(application_ids),
+                )
+            ).scalars()
+        )
+    interview_ids = [item.id for item in interviews]
+    interview_status_counts: dict[str, int] = {}
+    completed_interviews = 0
+    evaluated_interviews = 0
+    if interview_ids:
+        turns = list(
+            session.execute(
+                select(InterviewTurnRecord).where(
+                    InterviewTurnRecord.interview_id.in_(interview_ids)
+                )
+            ).scalars()
+        )
+        competency_assessments = list(
+            session.execute(
+                select(InterviewAssessmentRecord).where(
+                    InterviewAssessmentRecord.interview_id.in_(interview_ids)
+                )
+            ).scalars()
+        )
+        criterion_assessments = list(
+            session.execute(
+                select(InterviewCriterionAssessmentRecord).where(
+                    InterviewCriterionAssessmentRecord.interview_id.in_(interview_ids)
+                )
+            ).scalars()
+        )
+        turns_by_interview: dict[str, list[InterviewTurnRecord]] = {}
+        assessed_turns_by_interview: dict[str, set[str]] = {}
+        for turn in turns:
+            turns_by_interview.setdefault(turn.interview_id, []).append(turn)
+        for assessment in (*competency_assessments, *criterion_assessments):
+            assessed_turns_by_interview.setdefault(
+                assessment.interview_id, set()
+            ).add(assessment.turn_id)
+
+        for interview in interviews:
+            state = json.loads(interview.state_json)
+            if state.get("personal_data_erased"):
+                continue
+            status = state.get("status", "unknown")
+            interview_status_counts[status] = (
+                interview_status_counts.get(status, 0) + 1
+            )
+            interview_turns = turns_by_interview.get(interview.id, [])
+            completed_turn_ids = {
+                turn.id for turn in interview_turns if turn.status == "completed"
+            }
+            interview_completed = _interview_fully_completed(status, interview_turns)
+            if interview_completed:
+                completed_interviews += 1
+                if completed_turn_ids.issubset(
+                    assessed_turns_by_interview.get(interview.id, set())
+                ):
+                    evaluated_interviews += 1
+
+    return (
+        interview_status_counts,
+        completed_interviews,
+        evaluated_interviews,
+    )
+
+
+def _interview_fully_completed(status: str, turns: list[InterviewTurnRecord]) -> bool:
+    return (
+        status == "completed"
+        and bool(turns)
+        and all(turn.status == "completed" for turn in turns)
+    )
+
+
+def _campaign_outcome_counts(
+    session,
+    campaign: RecruitmentCampaignRecord,
+    application_ids: list[str],
+) -> dict[str, int]:
+    outcomes: dict[str, int] = {}
+    if application_ids:
+        outcome_rows = session.execute(
+            select(RecruitmentCampaignHiringOutcomeRecord).where(
+                RecruitmentCampaignHiringOutcomeRecord.organization_id
+                == campaign.organization_id,
+                RecruitmentCampaignHiringOutcomeRecord.campaign_id == campaign.id,
+                RecruitmentCampaignHiringOutcomeRecord.application_id.in_(
+                    application_ids
+                ),
+            )
+        ).scalars()
+        for item in outcome_rows:
+            outcomes[item.outcome] = outcomes.get(item.outcome, 0) + 1
+    return outcomes
+
+
+def _campaign_analytics(session, campaign: RecruitmentCampaignRecord) -> CampaignAnalytics:
+    applications, application_status_counts, screening_status_counts = (
+        _campaign_applications(session, campaign)
+    )
+    application_ids = [item.id for item in applications]
+    (
+        interview_status_counts,
+        completed_interviews,
+        evaluated_interviews,
+    ) = _campaign_interview_analytics(session, campaign, application_ids)
+    interview_count = sum(interview_status_counts.values())
+
+    return CampaignAnalytics(
+        application_count=len(applications),
+        application_status_counts=application_status_counts,
+        screening_status_counts=screening_status_counts,
+        interview_count=interview_count,
+        interview_status_counts=interview_status_counts,
+        completed_interviews=completed_interviews,
+        interview_completion_rate=(
+            round(completed_interviews / interview_count, 4)
+            if interview_count
+            else None
+        ),
+        interview_completion_denominator=interview_count,
+        evaluation_complete_interviews=evaluated_interviews,
+        evaluation_completion_rate=(
+            round(evaluated_interviews / interview_count, 4)
+            if interview_count
+            else None
+        ),
+        evaluation_completion_denominator=interview_count,
+        hiring_outcome_counts=_campaign_outcome_counts(
+            session, campaign, application_ids
+        ),
+    )
+
+
 class CampaignProgressResponse(BaseModel):
     campaign_id: str
     objective_status: str
@@ -291,6 +522,7 @@ class CampaignProgressResponse(BaseModel):
     withdrawn_outcomes: int
     remaining_hires: int | None
     work_counts: CampaignWorkCounts
+    analytics: CampaignAnalytics
     unresolved_questions: list[str]
     application_workflows: list[CampaignApplicationWorkflow] = Field(
         default_factory=list
@@ -318,6 +550,10 @@ class CampaignResponse(BaseModel):
     approval_reason: str | None = None
     approval_decided_by_user_id: str | None = None
     approval_decided_at: datetime | None = None
+    lifecycle_state: str = "active"
+    lifecycle_reason: str | None = None
+    lifecycle_changed_by_user_id: str | None = None
+    lifecycle_changed_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -331,6 +567,206 @@ class CandidateCampaignResponse(BaseModel):
 
 
 class RecruitmentCampaignService:
+    @classmethod
+    def transition_lifecycle(
+        cls,
+        campaign_id: str,
+        context: TenantContext,
+        payload: CampaignLifecycleRequest,
+    ) -> CampaignResponse:
+        if context.role not in {"recruiter", "org_admin", "platform_admin"}:
+            raise HTTPException(
+                status_code=403,
+                detail="Only recruiters or organization administrators can change campaign lifecycle",
+            )
+        now = datetime.now(UTC)
+        reason = (
+            " ".join(payload.reason.split())
+            if payload.reason is not None
+            else None
+        )
+        request_hash = hashlib.sha256(
+            json.dumps(
+                {"action": payload.action, "reason": reason},
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+        with SessionLocal.begin() as session:
+            campaign = cls._load_campaign(
+                session,
+                campaign_id,
+                organization_id=context.organization_id,
+            )
+            if campaign is None:
+                raise HTTPException(status_code=404, detail="Campaign not found")
+            cls._assert_authorized(campaign, context)
+            if (
+                campaign.lifecycle_idempotency_key is not None
+                and campaign.lifecycle_idempotency_key == payload.idempotency_key
+                and campaign.lifecycle_request_hash != request_hash
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Lifecycle idempotency key was used for a different action",
+                )
+            current = campaign.lifecycle_state
+            target = {
+                "pause": "paused",
+                "resume": "active",
+                "cancel": "cancelled",
+            }[payload.action]
+            if payload.action == "resume":
+                allowed = current in {"paused"} and campaign.approval_state == "approved"
+            elif payload.action == "pause":
+                allowed = current == "active" and campaign.approval_state == "approved"
+            else:
+                allowed = current in {"active", "paused"} and campaign.approval_state in {
+                    "approved",
+                    "pending_review",
+                }
+            if current == target:
+                return cls.serialize(campaign)
+            if not allowed:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Campaign cannot transition from {current} to {target}",
+                )
+            campaign.lifecycle_state = target
+            campaign.lifecycle_reason = reason
+            campaign.lifecycle_changed_by_user_id = context.actor_user_id
+            campaign.lifecycle_changed_at = now
+            campaign.lifecycle_idempotency_key = payload.idempotency_key
+            campaign.lifecycle_request_hash = request_hash
+            campaign.updated_at = now
+            if target == "cancelled":
+                campaign.approval_state = "rejected"
+                campaign.workflow_state = "rejected"
+                campaign.approval_reason = reason or "Campaign cancelled"
+                campaign.approval_decided_by_user_id = context.actor_user_id
+                campaign.approval_decided_at = now
+                applications = session.execute(
+                    select(RecruitmentApplicationRecord).where(
+                        RecruitmentApplicationRecord.organization_id
+                        == context.organization_id,
+                        RecruitmentApplicationRecord.campaign_id == campaign_id,
+                    )
+                ).scalars().all()
+                application_ids = [application.id for application in applications]
+                terminal_outcome_application_ids = set(
+                    session.execute(
+                        select(RecruitmentCampaignHiringOutcomeRecord.application_id).where(
+                            RecruitmentCampaignHiringOutcomeRecord.organization_id
+                            == context.organization_id,
+                            RecruitmentCampaignHiringOutcomeRecord.campaign_id
+                            == campaign_id,
+                        )
+                    ).scalars()
+                )
+                for application in applications:
+                    if (
+                        application.id in terminal_outcome_application_ids
+                        or application.status in {"withdrawn", "cancelled"}
+                    ):
+                        continue
+                    if application.status in {
+                        "pending",
+                        "running",
+                        "retryable_failure",
+                        "needs_review",
+                        "needs_attention",
+                        "failed",
+                    }:
+                        application.status = "cancelled"
+                        application.available_at = None
+                        application.lease_token = None
+                        application.lease_expires_at = None
+                        application.failure_code = "campaign_cancelled"
+                        application.failure_message = reason
+                        application.updated_at = now
+                if application_ids:
+                    for communication in session.execute(
+                        select(CandidateCommunicationRecord).where(
+                            CandidateCommunicationRecord.organization_id
+                            == context.organization_id,
+                            CandidateCommunicationRecord.application_id.in_(application_ids),
+                        )
+                    ).scalars():
+                        if communication.status not in {
+                            "sent",
+                            "delivered",
+                            "simulated",
+                            "cancelled",
+                            "rejected",
+                        }:
+                            communication.status = "cancelled"
+                            communication.delivery_status = None
+                            communication.available_at = None
+                            communication.lease_token = None
+                            communication.lease_expires_at = None
+                            communication.updated_at = now
+                    for availability in session.execute(
+                        select(CandidateAvailabilityRequestRecord).where(
+                            CandidateAvailabilityRequestRecord.organization_id
+                            == context.organization_id,
+                            CandidateAvailabilityRequestRecord.application_id.in_(application_ids),
+                        )
+                    ).scalars():
+                        if availability.status in {
+                            "pending_response",
+                            "responded",
+                            "reviewed",
+                        }:
+                            availability.status = "cancelled"
+                            availability.updated_at = now
+                    for schedule in session.execute(
+                        select(InterviewScheduleRecord).where(
+                            InterviewScheduleRecord.organization_id
+                            == context.organization_id,
+                            InterviewScheduleRecord.application_id.in_(application_ids),
+                        )
+                    ).scalars():
+                        if schedule.status in {
+                            "proposed",
+                            "pending_confirmation",
+                            "reschedule_pending",
+                        }:
+                            schedule.status = "cancelled"
+                            schedule.cancellation_reason = "campaign_cancelled"
+                            schedule.reservation_token = None
+                            schedule.version += 1
+                            schedule.updated_at = now
+                executions = session.execute(
+                    select(RecruitmentCampaignExecutionRecord).where(
+                        RecruitmentCampaignExecutionRecord.organization_id
+                        == context.organization_id,
+                        RecruitmentCampaignExecutionRecord.campaign_id
+                        == campaign_id,
+                    )
+                ).scalars().all()
+                for execution in executions:
+                    if execution.status not in {"completed", "cancelled"}:
+                        execution.status = "cancelled"
+                        execution.failure_code = "campaign_cancelled"
+                        execution.failure_message = reason
+                        execution.completed_at = now
+                        execution.available_at = None
+                        execution.lease_token = None
+                        execution.lease_expires_at = None
+                        execution.updated_at = now
+            session.add(
+                AccessAuditRecord(
+                    actor_user_id=context.actor_user_id,
+                    organization_id=context.organization_id,
+                    requested_organization_id=context.organization_id,
+                    action=f"campaign_lifecycle_{payload.action}",
+                    resource_type="recruitment_campaign",
+                    resource_id=campaign.id,
+                    outcome="allowed",
+                    support_reason=reason,
+                )
+            )
+            return cls.serialize(campaign)
     @staticmethod
     def _audit_approval(
         session,
@@ -629,6 +1065,8 @@ class RecruitmentCampaignService:
                         == campaign_id,
                         RecruitmentCampaignExecutionRecord.organization_id
                         == context.organization_id,
+                        RecruitmentCampaignExecutionRecord.workflow_type
+                        == CAMPAIGN_LIFECYCLE_WORKFLOW,
                         RecruitmentCampaignExecutionRecord.status.in_(
                             ("pending", "running", "retryable_failure", "waiting_for_approval")
                         ),
@@ -902,6 +1340,8 @@ class RecruitmentCampaignService:
                 select(RecruitmentCampaignExecutionRecord).where(
                     RecruitmentCampaignExecutionRecord.campaign_id == campaign.id,
                     RecruitmentCampaignExecutionRecord.status == "waiting_for_approval",
+                    RecruitmentCampaignExecutionRecord.workflow_type
+                    == CAMPAIGN_LIFECYCLE_WORKFLOW,
                 )
             ).scalar_one_or_none()
             if execution is not None:
@@ -951,6 +1391,8 @@ class RecruitmentCampaignService:
                 select(RecruitmentCampaignExecutionRecord).where(
                     RecruitmentCampaignExecutionRecord.campaign_id == campaign.id,
                     RecruitmentCampaignExecutionRecord.status == "waiting_for_approval",
+                    RecruitmentCampaignExecutionRecord.workflow_type
+                    == CAMPAIGN_LIFECYCLE_WORKFLOW,
                 )
             ).scalar_one_or_none()
             if execution is not None:
@@ -1047,6 +1489,49 @@ class RecruitmentCampaignService:
                         status_code=409,
                         detail="Application screening must be reviewed before recording an outcome",
                     )
+                if application.status in {"withdrawn", "cancelled"}:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="A withdrawn or cancelled application cannot receive a hiring outcome",
+                    )
+                if payload.outcome == "hired":
+                    interview = session.execute(
+                        select(InterviewRecord).where(
+                            InterviewRecord.organization_id
+                            == context.organization_id,
+                            InterviewRecord.application_id == application_id,
+                        )
+                    ).scalar_one_or_none()
+                    if interview is None:
+                        raise HTTPException(
+                            status_code=409,
+                            detail="A completed interview is required before a hire outcome",
+                        )
+                    interview_state = json.loads(interview.state_json)
+                    if (
+                        not isinstance(interview_state, dict)
+                        or interview_state.get("status") != "completed"
+                    ):
+                        raise HTTPException(
+                            status_code=409,
+                            detail="A completed interview is required before a hire outcome",
+                        )
+                    completed_turns = session.execute(
+                        select(InterviewTurnRecord.id).where(
+                            InterviewTurnRecord.interview_id == interview.id,
+                            InterviewTurnRecord.status != "completed",
+                        ).limit(1)
+                    ).scalar_one_or_none()
+                    if completed_turns is not None:
+                        raise HTTPException(
+                            status_code=409,
+                            detail="Every interview turn must be completed before a hire outcome",
+                        )
+                    if interview.evaluation_status != "finalized":
+                        raise HTTPException(
+                            status_code=409,
+                            detail="Finalized interview evaluation is required before a hire outcome",
+                        )
                 record = RecruitmentCampaignHiringOutcomeRecord(
                     id=str(uuid4()),
                     organization_id=campaign.organization_id,
@@ -1064,6 +1549,137 @@ class RecruitmentCampaignService:
                 )
                 session.add(record)
                 session.flush()
+                candidate = session.execute(
+                    select(CandidateRecord).where(
+                        CandidateRecord.organization_id == context.organization_id,
+                        CandidateRecord.id == application.candidate_id,
+                    )
+                ).scalar_one_or_none()
+                if candidate is not None:
+                    communication_key = f"outcome:{record.id}"
+                    existing = session.execute(
+                        select(CandidateCommunicationRecord).where(
+                            CandidateCommunicationRecord.organization_id
+                            == context.organization_id,
+                            CandidateCommunicationRecord.idempotency_key
+                            == communication_key,
+                        )
+                    ).scalar_one_or_none()
+                    if existing is None:
+                        from string import Template
+
+                        reference = f"campaign-{campaign.id[:8]}"
+                        values = {
+                            "candidate_name": candidate.name,
+                            "campaign_reference": reference,
+                        }
+                        if payload.outcome == "hired":
+                            template_type = "interview_completion"
+                            subject_template = "Application update - ${campaign_reference}"
+                            body_template = (
+                                "Hello ${candidate_name},\\n\\n"
+                                "We are pleased to confirm that you have been selected for "
+                                "${campaign_reference}.\\n"
+                            )
+                        else:
+                            template_type = "rejection_notification"
+                            subject_template = "Application status - ${campaign_reference}"
+                            body_template = (
+                                "Hello ${candidate_name},\\n\\n"
+                                "The recruitment team has completed the review of "
+                                "${campaign_reference}. Please contact the team if you "
+                                "have questions.\\n"
+                            )
+                        communication = CandidateCommunicationRecord(
+                            id=str(uuid4()),
+                            organization_id=context.organization_id,
+                            campaign_id=campaign.id,
+                            application_id=application.id,
+                            idempotency_key=communication_key,
+                            request_hash=record.request_hash,
+                            template_type=template_type,
+                            template_version="outcome-v1",
+                            template_snapshot_json=json.dumps(
+                                {
+                                    "subject_template": subject_template,
+                                    "body_template": body_template,
+                                    "variables": ["candidate_name", "campaign_reference"],
+                                    "outcome_id": record.id,
+                                },
+                                sort_keys=True,
+                            ),
+                            recipient_email=candidate.email,
+                            subject=Template(subject_template).substitute(values).strip(),
+                            body=Template(body_template).substitute(values).strip(),
+                            status="draft",
+                            created_by_user_id=context.actor_user_id,
+                            attempt_count=0,
+                            max_attempts=3,
+                            created_at=now,
+                            updated_at=now,
+                        )
+                        session.add(communication)
+                        session.flush()
+                        session.add(
+                            CandidateCommunicationEventRecord(
+                                id=str(uuid4()),
+                                organization_id=context.organization_id,
+                                communication_id=communication.id,
+                                actor_user_id=context.actor_user_id,
+                                event_type="communication_draft_created",
+                                outcome="created",
+                                details_json=json.dumps(
+                                    {
+                                        "from_status": None,
+                                        "to_status": "draft",
+                                        "outcome_id": record.id,
+                                    },
+                                    sort_keys=True,
+                                ),
+                                created_at=now,
+                            )
+                        )
+                for communication in session.execute(
+                    select(CandidateCommunicationRecord).where(
+                        CandidateCommunicationRecord.organization_id
+                        == context.organization_id,
+                        CandidateCommunicationRecord.application_id
+                        == application_id,
+                    )
+                ).scalars():
+                    if communication.status not in {
+                        "sent",
+                        "delivered",
+                        "simulated",
+                        "cancelled",
+                        "rejected",
+                    }:
+                        communication.status = "cancelled"
+                        communication.delivery_status = None
+                        communication.available_at = None
+                        communication.lease_token = None
+                        communication.lease_expires_at = None
+                        communication.updated_at = now
+                for schedule in session.execute(
+                    select(InterviewScheduleRecord).where(
+                        InterviewScheduleRecord.organization_id
+                        == context.organization_id,
+                        InterviewScheduleRecord.application_id
+                        == application_id,
+                    )
+                ).scalars():
+                    if schedule.status in {
+                        "proposed",
+                        "pending_confirmation",
+                        "reschedule_pending",
+                    }:
+                        schedule.status = "cancelled"
+                        schedule.cancellation_reason = (
+                            f"application_outcome_{payload.outcome}"
+                        )
+                        schedule.reservation_token = None
+                        schedule.version += 1
+                        schedule.updated_at = now
                 session.add(
                     AccessAuditRecord(
                         actor_user_id=context.actor_user_id,
@@ -1108,6 +1724,8 @@ class RecruitmentCampaignService:
                 RecruitmentCampaignExecutionRecord.organization_id
                 == campaign.organization_id,
                 RecruitmentCampaignExecutionRecord.campaign_id == campaign.id,
+                RecruitmentCampaignExecutionRecord.workflow_type
+                == CAMPAIGN_LIFECYCLE_WORKFLOW,
             )
         ).scalar_one_or_none()
         if execution is None or execution.status == "completed":
@@ -1146,6 +1764,8 @@ class RecruitmentCampaignService:
                 RecruitmentCampaignExecutionRecord.organization_id
                 == campaign.organization_id,
                 RecruitmentCampaignExecutionRecord.campaign_id == campaign.id,
+                RecruitmentCampaignExecutionRecord.workflow_type
+                == CAMPAIGN_LIFECYCLE_WORKFLOW,
             )
         ).scalar_one_or_none()
         if execution is None:
@@ -1264,6 +1884,8 @@ class RecruitmentCampaignService:
                 RecruitmentCampaignExecutionRecord.organization_id
                 == campaign.organization_id,
                 RecruitmentCampaignExecutionRecord.campaign_id == campaign.id,
+                RecruitmentCampaignExecutionRecord.workflow_type
+                == CAMPAIGN_LIFECYCLE_WORKFLOW,
             )
         ).scalars():
             cls._add_progress_status(counts, execution_status)
@@ -1450,6 +2072,7 @@ class RecruitmentCampaignService:
                 withdrawn_outcomes=withdrawn,
                 remaining_hires=remaining,
                 work_counts=counts,
+                analytics=_campaign_analytics(session, campaign),
                 unresolved_questions=objective.unresolved_questions(),
                 application_workflows=cls._application_workflows(session, campaign),
             )
@@ -1463,6 +2086,8 @@ class RecruitmentCampaignService:
                 RecruitmentCampaignExecutionRecord.organization_id
                 == campaign.organization_id,
                 RecruitmentCampaignExecutionRecord.campaign_id == campaign.id,
+                RecruitmentCampaignExecutionRecord.workflow_type
+                == CAMPAIGN_LIFECYCLE_WORKFLOW,
             )
         ).scalar_one_or_none()
         if execution_id is None:
@@ -1524,6 +2149,10 @@ class RecruitmentCampaignService:
             approval_reason=record.approval_reason,
             approval_decided_by_user_id=record.approval_decided_by_user_id,
             approval_decided_at=record.approval_decided_at,
+            lifecycle_state=record.lifecycle_state,
+            lifecycle_reason=record.lifecycle_reason,
+            lifecycle_changed_by_user_id=record.lifecycle_changed_by_user_id,
+            lifecycle_changed_at=record.lifecycle_changed_at,
             created_at=record.created_at,
             updated_at=record.updated_at,
         )

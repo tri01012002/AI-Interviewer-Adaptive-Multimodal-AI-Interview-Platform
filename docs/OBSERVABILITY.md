@@ -38,7 +38,7 @@ All names are prefixed `ai_interviewer_`.
 | --- | --- | --- | --- |
 | `http_requests_total` | counter | method, route, status_class | Every HTTP request, `RequestContextMiddleware` (excludes `/metrics`) |
 | `http_request_duration_seconds` | histogram | method, route | Same |
-| `rate_limit_decisions_total` | counter | scope (`interview_answer`, `cv_upload`, `login`), outcome (`allowed`, `limited`, `backend_error`) | `enforce_rate_limit` in `apps/api/middleware/rate_limit.py` |
+| `rate_limit_decisions_total` | counter | scope (`interview_answer`, `voice_answer`, `cv_upload`, `login`), outcome (`allowed`, `limited`, `backend_error`) | `enforce_rate_limit` in `apps/api/middleware/rate_limit.py` |
 | `llm_requests_total` | counter | provider, operation (`generate`, `generate_structured`), outcome (`success`, `error`), error_category (`none`, `auth`, `rate_limited`, `server_error`, `timeout`, `network`, `invalid_response`, `http_error`) | Each logical `OpenAIProvider` completion (retries included) |
 | `llm_request_duration_seconds` | histogram | provider, operation, outcome | Same |
 | `llm_tokens_total` | counter | provider, kind (`prompt`, `completion`) | `usage.prompt_tokens` / `usage.completion_tokens` of the provider response, when present |
@@ -56,7 +56,20 @@ All names are prefixed `ai_interviewer_`.
 | `voice_provider_requests_total` | counter | kind (`stt`, `tts`), provider (`fake`, `assemblylabs`, `elevenlabs`), operation (`start`, `stream`, `finalize`, `synthesize`), outcome | `voice/session.py` STT start / streaming / finalization, TTS stream |
 | `voice_provider_duration_seconds` | histogram | kind, provider, operation (`finalize`, `synthesize`) | STT finalization and full TTS stream |
 | `voice_provider_errors_total` | counter | kind, provider, error_code (normalized `VoiceErrorCode`, e.g. `STT_TIMEOUT`, `TTS_RATE_LIMITED`) | Same, failures only |
-| `dependency_up` | gauge | dependency (`database`, `redis`) | `/health/ready` (and `/readiness`) |
+| `voice_websocket_connections_total` | counter | - | Authorized voice sessions started |
+| `voice_websocket_disconnections_total` | counter | outcome (`client_disconnect`, `server_close`, `error`) | Voice session cleanup |
+| `voice_audio_validation_failures_total` | counter | reason | Rejected audio frames and utterances |
+| `interview_lifecycle_failures_total` | counter | operation, category | Interview API failure responses |
+| `database_queries_total` | counter | operation, outcome | SQLAlchemy statement execution |
+| `database_query_duration_seconds` | histogram | operation, outcome | SQLAlchemy statement latency |
+| `database_failures_total` | counter | category (`connection`, `pool_exhaustion`, `query`) | Database connect, pool, and query failures |
+| `database_pool_checked_out` | gauge | - | Checked-out connections on supported pools |
+| `redis_operations_total` | counter | operation, outcome | Redis client and rate-limit operations |
+| `redis_operation_duration_seconds` | histogram | operation, outcome | Redis operation latency |
+| `redis_failures_total` | counter | operation | Failed Redis operations |
+| `rag_ingestions_total` | counter | outcome (`success`, `duplicate`, `error`) | Document ingestion |
+| `rag_ingestion_duration_seconds` | histogram | outcome | Document ingestion latency |
+| `dependency_up` | gauge | dependency (`database`, `redis`, `campaign_worker`) | `/health/ready` and `/health/worker/ready` |
 | `dependency_check_duration_seconds` | histogram | dependency | Same |
 
 Notes:
@@ -65,7 +78,10 @@ Notes:
   application / communication steps of `dispatch_once`. Campaign executions run by
   `RecruitmentCampaignOrchestrator.dispatch_once` (the synchronous helper) are visible
   through lease-renewal metrics and logs only.
-* Voice metrics record what the client was told; they never change the events sent.
+* Rate-limit decisions, including voice answer submissions, are counted under
+  `rate_limit_decisions_total` with bounded scopes and outcomes.
+* `/health/ready` checks the database and Redis; `/health/worker/ready` separately checks
+  persisted campaign-worker heartbeat status. The worker check is not folded into API readiness.
 
 ## GET /metrics
 
@@ -105,9 +121,11 @@ JSON logs (`utils/logger.CustomJsonFormatter`) carry `timestamp`, `level`, `logg
 * Alerting rules, SLOs and dashboards (no Prometheus rules or Grafana JSON ship here).
 * An error-reporting backend (`SENTRY_DSN` / `LANGWATCH_*` settings exist but nothing
   sends to them).
-* Multi-process aggregation: uvicorn with several workers, or the separate worker
-  process, each hold their own registry. `prometheus_client` multiprocess mode is not
-  configured, and the recruitment worker does not serve its own `/metrics` endpoint.
+* Metrics are process-local; Prometheus multiprocess mode is not configured. Production
+  supports exactly one API worker per container (`API_WORKERS=1`) and expects each API
+  replica to be scraped individually. Production startup rejects `API_WORKERS != 1`;
+  do not override the Uvicorn command with multiple workers. The recruitment worker has
+  its own registry and does not serve a `/metrics` endpoint.
 * Embedding-provider and SMTP send metrics; per-model labels (deliberately omitted to keep
   cardinality fixed).
 
@@ -117,8 +135,8 @@ JSON logs (`utils/logger.CustomJsonFormatter`) carry `timestamp`, `level`, `logg
 * In production set `METRICS_BEARER_TOKEN` from a secret store and configure the scraper
   with the same bearer token; restrict `/metrics` at the ingress to the scraper network as
   defense in depth.
-* Run one API process per container (or configure multiprocess mode) so a scrape sees the
-  whole process's counters; scrape each replica individually.
+* Run one API process per container (`API_WORKERS=1`) so a scrape sees the whole process's
+  counters; scale with separate replicas and scrape each replica individually.
 * To scrape the recruitment worker, expose its registry (for example a sidecar HTTP server
   calling `utils.metrics.render_latest()`); until then rely on its logs and
   `python -m services.recruitment_campaign_worker status`.

@@ -24,6 +24,7 @@ from services.database import (
     CandidateRecord,
     InterviewScheduleEventRecord,
     InterviewScheduleMutexRecord,
+    InterviewScheduleNotificationOutboxRecord,
     InterviewScheduleRecord,
     InterviewScheduleReservationRecord,
     OrganizationMembershipRecord,
@@ -38,6 +39,26 @@ MAX_PENDING_LIFETIME = timedelta(days=7)
 MAX_EXCLUSIVE_RESOURCES = 10
 RESOURCE_KEY_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 MUTEX_ID = "global"
+_SCHEDULE_NOTIFICATION_EVENTS = {
+    "submitted_for_confirmation": ("interview_invitation", ("candidate",)),
+    "candidate_selected_slot": (
+        "slot_selection_confirmation",
+        ("candidate", "recruiter"),
+    ),
+    "reservation_confirmed_internal": (
+        "appointment_confirmation",
+        ("candidate", "recruiter"),
+    ),
+    "schedule_cancelled": ("cancellation", ("candidate", "recruiter")),
+    "schedule_cancelled_ineligible": ("cancellation", ("candidate", "recruiter")),
+    "reschedule_cancelled_with_original": (
+        "cancellation",
+        ("candidate", "recruiter"),
+    ),
+    "schedule_expired": ("expiration", ("candidate",)),
+    "reschedule_proposed": ("reschedule", ("candidate",)),
+    "reservation_replaced": ("reschedule", ("candidate", "recruiter")),
+}
 
 
 class InterviewScheduleProposal(BaseModel):
@@ -108,6 +129,37 @@ class InterviewScheduleDetailResponse(InterviewScheduleResponse):
     events: list[InterviewScheduleEventResponse]
 
 
+class CandidateInterviewScheduleResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    campaign_id: str
+    application_id: str
+    status: str
+    start_at: datetime
+    end_at: datetime
+    timezone_name: str
+    duration_minutes: int
+    version: int
+    expires_at: datetime
+    rescheduled_from_id: str | None
+    can_select: bool
+    created_at: datetime
+    updated_at: datetime
+
+
+class CandidateInterviewScheduleEventResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    event_type: str
+    outcome: str
+    created_at: datetime
+
+
+class CandidateInterviewScheduleDetailResponse(CandidateInterviewScheduleResponse):
+    events: list[CandidateInterviewScheduleEventResponse]
+
+
 class CompatibleSlotResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -169,7 +221,9 @@ class InterviewSchedulingService:
 
     @staticmethod
     def _ensure_eligible(application, campaign) -> None:
-        if application.status != "needs_review" or campaign.approval_state != "approved":
+        if application.status != "needs_review" or not RecruitmentCampaignService.approval_is_current(
+            campaign
+        ):
             raise HTTPException(
                 status_code=409,
                 detail="Application and approved campaign must remain eligible for scheduling",
@@ -349,9 +403,10 @@ class InterviewSchedulingService:
 
     @staticmethod
     def _event(session, schedule, actor_id, event_type, outcome, now, details=None) -> None:
+        event_id = str(uuid4())
         session.add(
             InterviewScheduleEventRecord(
-                id=str(uuid4()),
+                id=event_id,
                 organization_id=schedule.organization_id,
                 schedule_id=schedule.id,
                 actor_user_id=actor_id,
@@ -361,6 +416,24 @@ class InterviewSchedulingService:
                 created_at=now,
             )
         )
+        notification = _SCHEDULE_NOTIFICATION_EVENTS.get(event_type)
+        if notification is None:
+            return
+        notification_type, recipient_roles = notification
+        for recipient_role in recipient_roles:
+            session.add(
+                InterviewScheduleNotificationOutboxRecord(
+                    id=str(uuid4()),
+                    organization_id=schedule.organization_id,
+                    schedule_id=schedule.id,
+                    event_id=event_id,
+                    notification_type=notification_type,
+                    recipient_role=recipient_role,
+                    idempotency_key=f"{event_id}:{notification_type}:{recipient_role}",
+                    payload_json="{}",
+                    created_at=now,
+                )
+            )
 
     @staticmethod
     def _audit(session, schedule, context, action: str, outcome: str = "allowed") -> None:
@@ -402,6 +475,25 @@ class InterviewSchedulingService:
         )
 
     @classmethod
+    def _serialize_candidate(cls, schedule) -> CandidateInterviewScheduleResponse:
+        return CandidateInterviewScheduleResponse(
+            id=schedule.id,
+            campaign_id=schedule.campaign_id,
+            application_id=schedule.application_id,
+            status=schedule.status,
+            start_at=cls._utc(schedule.start_at),
+            end_at=cls._utc(schedule.end_at),
+            timezone_name=schedule.timezone_name,
+            duration_minutes=schedule.duration_minutes,
+            version=schedule.version,
+            expires_at=cls._utc(schedule.expires_at),
+            rescheduled_from_id=schedule.rescheduled_from_id,
+            can_select=schedule.status in {"pending_confirmation", "reschedule_pending"},
+            created_at=cls._utc(schedule.created_at),
+            updated_at=cls._utc(schedule.updated_at),
+        )
+
+    @classmethod
     def _load_visible_schedule(cls, session, schedule_id: str, context: TenantContext):
         schedule = session.execute(
             select(InterviewScheduleRecord).where(
@@ -419,7 +511,7 @@ class InterviewSchedulingService:
                     CandidateRecord.user_id == context.actor_user_id,
                 )
             ).scalar_one_or_none()
-            if candidate is None:
+            if candidate is None or schedule.status in {"proposed", "needs_attention"}:
                 raise HTTPException(status_code=404, detail="Interview schedule not found")
         else:
             campaign = session.execute(
@@ -736,6 +828,10 @@ class InterviewSchedulingService:
             session, schedule.campaign_id, schedule.application_id, context
         )
         cls._ensure_eligible(application, campaign)
+        cls._validate_schedule_availability(session, schedule, now)
+
+    @classmethod
+    def _validate_schedule_availability(cls, session, schedule, now: datetime) -> None:
         availability, response, start, end = cls._availability_slot(
             session,
             organization_id=schedule.organization_id,
@@ -755,6 +851,31 @@ class InterviewSchedulingService:
                 status_code=409,
                 detail="Candidate availability changed; propose a new slot",
             )
+
+    @classmethod
+    def _validate_candidate_selection_eligibility(
+        cls, session, schedule, now: datetime
+    ) -> None:
+        application = session.execute(
+            select(RecruitmentApplicationRecord).where(
+                RecruitmentApplicationRecord.id == schedule.application_id,
+                RecruitmentApplicationRecord.campaign_id == schedule.campaign_id,
+                RecruitmentApplicationRecord.organization_id == schedule.organization_id,
+            )
+        ).scalar_one_or_none()
+        campaign = session.execute(
+            select(RecruitmentCampaignRecord).where(
+                RecruitmentCampaignRecord.id == schedule.campaign_id,
+                RecruitmentCampaignRecord.organization_id == schedule.organization_id,
+            )
+        ).scalar_one_or_none()
+        if application is None or campaign is None:
+            raise HTTPException(status_code=404, detail="Interview schedule not found")
+        cls._ensure_eligible(application, campaign)
+        cls._require_active_interviewer(
+            session, schedule.organization_id, schedule.interviewer_user_id
+        )
+        cls._validate_schedule_availability(session, schedule, now)
 
     @classmethod
     def _load_replacement_parent(cls, session, schedule, context: TenantContext):
@@ -801,7 +922,14 @@ class InterviewSchedulingService:
 
     @classmethod
     def _commit_reservation(
-        cls, session, schedule, old_schedule, context: TenantContext, now: datetime
+        cls,
+        session,
+        schedule,
+        old_schedule,
+        context: TenantContext,
+        now: datetime,
+        *,
+        audit_action: str = "interview_schedule_confirmed_internal",
     ) -> InterviewScheduleResponse:
         token = str(uuid4())
         for resource_type, resource_key in cls._reservation_resources(schedule):
@@ -911,7 +1039,7 @@ class InterviewSchedulingService:
                 ),
             },
         )
-        cls._audit(session, schedule, context, "interview_schedule_confirmed_internal")
+        cls._audit(session, schedule, context, audit_action)
         return cls._serialize(schedule)
 
     @classmethod
@@ -923,6 +1051,7 @@ class InterviewSchedulingService:
         *,
         now: datetime | None = None,
     ) -> InterviewScheduleResponse:
+        cls._require_recruiter(context)
         instant = cls._now(now)
         conflict = False
         result: InterviewScheduleResponse | None = None
@@ -973,6 +1102,93 @@ class InterviewSchedulingService:
         return result
 
     @classmethod
+    def select(
+        cls,
+        schedule_id: str,
+        context: TenantContext,
+        payload: InterviewScheduleTransition,
+        *,
+        now: datetime | None = None,
+    ) -> CandidateInterviewScheduleResponse:
+        if context.role != "candidate":
+            raise HTTPException(status_code=403, detail="Candidate access required")
+        instant = cls._now(now)
+        conflict = False
+        result: CandidateInterviewScheduleResponse | None = None
+        try:
+            with SessionLocal.begin() as session:
+                cls._lock_reservations(session)
+                schedule = cls._load_visible_schedule(session, schedule_id, context)
+                if (
+                    schedule.status == "confirmed_internal"
+                    and schedule.confirmed_by_user_id == context.actor_user_id
+                ):
+                    result = cls._serialize_candidate(schedule)
+                else:
+                    cls._validate_confirmation_state(
+                        schedule, payload.expected_version, instant
+                    )
+                    cls._validate_candidate_selection_eligibility(
+                        session, schedule, instant
+                    )
+                    old_schedule = cls._load_replacement_parent(
+                        session, schedule, context
+                    )
+                    conflict_record = cls._conflict(
+                        session,
+                        schedule,
+                        exclude_schedule_id=(
+                            None if old_schedule is None else old_schedule.id
+                        ),
+                    )
+                    if conflict_record is not None:
+                        cls._record_conflict(
+                            session, schedule, conflict_record, context, instant
+                        )
+                        conflict = True
+                    else:
+                        cls._event(
+                            session,
+                            schedule,
+                            context.actor_user_id,
+                            "candidate_selected_slot",
+                            "accepted",
+                            instant,
+                            {
+                                "start_at": cls._utc(schedule.start_at).isoformat(),
+                                "end_at": cls._utc(schedule.end_at).isoformat(),
+                            },
+                        )
+                        cls._commit_reservation(
+                            session,
+                            schedule,
+                            old_schedule,
+                            context,
+                            instant,
+                            audit_action="interview_schedule_candidate_selected",
+                        )
+                        result = cls._serialize_candidate(schedule)
+        except OperationalError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Scheduling is temporarily busy; retry the same request",
+                headers={"Retry-After": "1"},
+            ) from exc
+        except IntegrityError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail="The reservation changed concurrently; reload and retry",
+            ) from exc
+        if conflict:
+            raise HTTPException(
+                status_code=409,
+                detail="The selected slot conflicts with an active reservation",
+            )
+        if result is None:
+            raise RuntimeError("Candidate slot selection completed without a result")
+        return result
+
+    @classmethod
     def cancel(
         cls,
         schedule_id: str,
@@ -980,12 +1196,14 @@ class InterviewSchedulingService:
         payload: InterviewScheduleCancellation,
         *,
         now: datetime | None = None,
-    ) -> InterviewScheduleResponse:
+    ) -> InterviewScheduleResponse | CandidateInterviewScheduleResponse:
         instant = cls._now(now)
         with SessionLocal.begin() as session:
             cls._lock_reservations(session)
             schedule = cls._load_visible_schedule(session, schedule_id, context)
             if schedule.status == "cancelled":
+                if context.role == "candidate":
+                    return cls._serialize_candidate(schedule)
                 return cls._serialize(schedule)
             if schedule.version != payload.expected_version:
                 raise HTTPException(status_code=409, detail="Schedule version is stale")
@@ -1057,23 +1275,50 @@ class InterviewSchedulingService:
                 },
             )
             cls._audit(session, schedule, context, "interview_schedule_cancelled")
+            if context.role == "candidate":
+                return cls._serialize_candidate(schedule)
             return cls._serialize(schedule)
 
     @classmethod
     def get(
         cls, schedule_id: str, context: TenantContext
-    ) -> InterviewScheduleDetailResponse:
+    ) -> InterviewScheduleDetailResponse | CandidateInterviewScheduleDetailResponse:
         with SessionLocal() as session:
             schedule = cls._load_visible_schedule(session, schedule_id, context)
-            serialized = cls._serialize(schedule).model_dump()
-            events = session.execute(
+            events = list(session.execute(
                 select(InterviewScheduleEventRecord)
                 .where(
                     InterviewScheduleEventRecord.organization_id == schedule.organization_id,
                     InterviewScheduleEventRecord.schedule_id == schedule.id,
                 )
                 .order_by(InterviewScheduleEventRecord.created_at, InterviewScheduleEventRecord.id)
-            ).scalars()
+            ).scalars())
+            if context.role == "candidate":
+                visible_event_types = {
+                    "proposal_created",
+                    "submitted_for_confirmation",
+                    "candidate_selected_slot",
+                    "reservation_confirmed_internal",
+                    "reschedule_proposed",
+                    "reservation_replaced",
+                    "reschedule_cancelled_with_original",
+                    "schedule_cancelled",
+                    "schedule_cancelled_ineligible",
+                    "schedule_expired",
+                }
+                return CandidateInterviewScheduleDetailResponse(
+                    **cls._serialize_candidate(schedule).model_dump(),
+                    events=[
+                        CandidateInterviewScheduleEventResponse(
+                            event_type=event.event_type,
+                            outcome=event.outcome,
+                            created_at=cls._utc(event.created_at),
+                        )
+                        for event in events
+                        if event.event_type in visible_event_types
+                    ],
+                )
+            serialized = cls._serialize(schedule).model_dump()
             serialized["events"] = [
                 InterviewScheduleEventResponse(
                     event_type=event.event_type,
@@ -1118,7 +1363,7 @@ class InterviewSchedulingService:
     @classmethod
     def list_for_candidate(
         cls, context: TenantContext
-    ) -> list[InterviewScheduleResponse]:
+    ) -> list[CandidateInterviewScheduleResponse]:
         if context.role != "candidate":
             raise HTTPException(status_code=403, detail="Candidate access required")
         with SessionLocal() as session:
@@ -1136,10 +1381,46 @@ class InterviewSchedulingService:
                     InterviewScheduleRecord.organization_id
                     == context.organization_id,
                     CandidateRecord.user_id == context.actor_user_id,
+                    InterviewScheduleRecord.status.notin_(
+                        ("proposed", "needs_attention")
+                    ),
                 )
                 .order_by(InterviewScheduleRecord.start_at.desc())
             ).scalars()
-            return [cls._serialize(record) for record in records]
+            return [cls._serialize_candidate(record) for record in records]
+
+    @classmethod
+    def process_notification_outbox_once(
+        cls, *, limit: int = 100, now: datetime | None = None
+    ) -> int:
+        if not 1 <= limit <= 500:
+            raise ValueError("Notification batch limit must be between 1 and 500")
+        instant = cls._now(now)
+        with SessionLocal.begin() as session:
+            notification_ids = list(
+                session.execute(
+                    select(InterviewScheduleNotificationOutboxRecord.id)
+                    .where(
+                        InterviewScheduleNotificationOutboxRecord.status == "pending"
+                    )
+                    .order_by(
+                        InterviewScheduleNotificationOutboxRecord.created_at,
+                        InterviewScheduleNotificationOutboxRecord.id,
+                    )
+                    .limit(limit)
+                ).scalars()
+            )
+            if not notification_ids:
+                return 0
+            updated = session.execute(
+                update(InterviewScheduleNotificationOutboxRecord)
+                .where(
+                    InterviewScheduleNotificationOutboxRecord.id.in_(notification_ids),
+                    InterviewScheduleNotificationOutboxRecord.status == "pending",
+                )
+                .values(status="recorded_offline", processed_at=instant)
+            )
+            return max(updated.rowcount or 0, 0)
 
     @classmethod
     def expire_due(cls, *, limit: int = 100, now: datetime | None = None) -> int:

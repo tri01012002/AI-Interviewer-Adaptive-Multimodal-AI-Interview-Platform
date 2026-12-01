@@ -167,7 +167,7 @@ class InterviewAgentCore:
             "skills": {},
             "history": [],
             "status": "active",
-            "overall_score": 0.0,
+            "overall_score": None,
             "evaluation": {},
             "follow_up_questions": [],
             "mode": "text",
@@ -344,18 +344,20 @@ class InterviewAgentCore:
         analysis = state["extracted_evidence"]
         competencies = {key: dict(value) for key, value in state.get("competency_state", {}).items()}
         for competency in analysis.competencies:
-            current = competencies.setdefault(competency, {"score": 0, "evidence": [], "evidence_count": 0})
+            current = competencies.setdefault(
+                competency, {"evidence": [], "evidence_count": 0}
+            )
             current["evidence"] = list(dict.fromkeys([*current.get("evidence", []), *analysis.evidence]))
             current["evidence_count"] = current.get("evidence_count", 0) + len(analysis.evidence)
-            current["score"] = min(
-                5,
-                max(
-                    current.get("score", 0),
-                    state["evaluation"].assessment.score
-                    if state.get("evaluation") is not None
-                    else len(analysis.evidence),
-                ),
+            assessment_score = (
+                state["evaluation"].assessment.score
+                if state.get("evaluation") is not None
+                else len(analysis.evidence)
             )
+            if assessment_score is not None:
+                current["score"] = min(
+                    5, max(current.get("score") or 0, assessment_score)
+                )
             current["evidence_strength"] = analysis.evidence_strength
             if state.get("evaluation") is not None:
                 current["confidence"] = state["evaluation"].assessment.confidence
@@ -445,7 +447,11 @@ class InterviewAgentCore:
         rubric = Rubric.model_validate(state.get("rubric", {}))
         gaps = state.get("identified_gaps", [])
         requested = assessment.next_action.value
-        if requested == "DECREASE_DIFFICULTY" and assessment.score <= 2:
+        if (
+            requested == "DECREASE_DIFFICULTY"
+            and assessment.score is not None
+            and assessment.score <= 2
+        ):
             return (
                 "DECREASE_DIFFICULTY",
                 "Low assessed performance justifies a simpler follow-up.",
@@ -498,7 +504,7 @@ class InterviewAgentCore:
     ) -> bool:
         competencies = plan.get("competencies", [])
         return bool(competencies) and all(
-            competency_state.get(competency, {}).get("score", 0) >= 3
+            (competency_state.get(competency, {}).get("score") or 0) >= 3
             for competency in competencies
         )
 
@@ -555,9 +561,15 @@ class InterviewAgentCore:
             context = self._context_retriever(retrieval_state)
             sources = [
                 {
-                    "document_id": str(source["document_id"]),
-                    "chunk_id": str(source["chunk_id"]),
-                    "scope": str(source["scope"]),
+                    key: str(source[key])
+                    for key in (
+                        "document_id",
+                        "chunk_id",
+                        "scope",
+                        "page_number",
+                        "section_heading",
+                    )
+                    if key in source
                 }
                 for source in getattr(context, "sources", ())
             ]

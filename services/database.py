@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime, timezone
 from pathlib import Path
+from time import perf_counter
 
 from sqlalchemy import (
     Boolean,
@@ -19,13 +20,29 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     create_engine,
+    event,
     text,
 )
+from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
+from sqlalchemy.pool import QueuePool
 
 from config import settings
+from utils import metrics
 
 CAMPAIGN_WORKER_CONTROL_ID = "recruitment_campaigns"
+CAMPAIGN_LIFECYCLE_WORKFLOW = "campaign_lifecycle"
+
+
+class MetricsQueuePool(QueuePool):
+    """QueuePool that counts real connection-acquisition timeouts."""
+
+    def connect(self):
+        try:
+            return super().connect()
+        except SQLAlchemyTimeoutError:
+            metrics.inc("database_failures_total", {"category": "pool_exhaustion"})
+            raise
 
 
 def _resolve_database_url() -> str:
@@ -216,11 +233,31 @@ class RecruitmentCampaignRecord(Base):
     approval_decided_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    lifecycle_state: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="active", server_default="active"
+    )
+    lifecycle_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    lifecycle_changed_by_user_id: Mapped[str | None] = mapped_column(
+        String, ForeignKey("users.id"), nullable=True
+    )
+    lifecycle_changed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    lifecycle_idempotency_key: Mapped[str | None] = mapped_column(
+        String(128), nullable=True
+    )
+    lifecycle_request_hash: Mapped[str | None] = mapped_column(
+        String(64), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC), onupdate=lambda: datetime.now(UTC), nullable=False)
 
     __table_args__ = (
         CheckConstraint("approval_state IN ('draft', 'pending_review', 'approved', 'rejected')", name="ck_recruitment_campaigns_approval_state"),
+        CheckConstraint(
+            "lifecycle_state IN ('active', 'paused', 'cancelled', 'completed')",
+            name="ck_recruitment_campaigns_lifecycle_state",
+        ),
         CheckConstraint("workflow_state IN ('brief_created', 'requirements_defined', 'job_description_ready', 'rubric_ready', 'application_form_ready', 'pending_approval', 'approved', 'rejected')", name="ck_recruitment_campaigns_workflow_state"),
         UniqueConstraint("organization_id", "id", name="uq_recruitment_campaigns_org_id"),
         Index("ix_recruitment_campaigns_org_owner", "organization_id", "owner_user_id"),
@@ -324,6 +361,18 @@ class RecruitmentCampaignExecutionRecord(Base):
     requested_by_user_id: Mapped[str] = mapped_column(
         String, ForeignKey("users.id"), nullable=False
     )
+    workflow_type: Mapped[str] = mapped_column(
+        String,
+        nullable=False,
+        default=CAMPAIGN_LIFECYCLE_WORKFLOW,
+        server_default=CAMPAIGN_LIFECYCLE_WORKFLOW,
+    )
+    workflow_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default="1"
+    )
+    idempotency_key: Mapped[str | None] = mapped_column(String, nullable=True)
+    approval_reference_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    correlation_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     status: Mapped[str] = mapped_column(String, nullable=False, default="pending")
     attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
@@ -352,11 +401,13 @@ class RecruitmentCampaignExecutionRecord(Base):
     __table_args__ = (
         CheckConstraint(
             "status IN ('pending', 'running', 'waiting_for_approval', 'completed', "
-            "'awaiting_progress', 'retryable_failure', 'needs_attention')",
+            "'awaiting_progress', 'retryable_failure', 'needs_attention', 'paused', "
+            "'failed', 'cancelled')",
             name="ck_recruitment_campaign_executions_status",
         ),
         UniqueConstraint(
-            "campaign_id", name="uq_recruitment_campaign_execution_campaign"
+            "idempotency_key",
+            name="uq_recruitment_campaign_execution_idempotency",
         ),
         Index(
             "ix_recruitment_campaign_executions_org_status",
@@ -366,6 +417,13 @@ class RecruitmentCampaignExecutionRecord(Base):
         ),
         Index(
             "ix_recruitment_campaign_executions_dispatch",
+            "status",
+            "available_at",
+            "lease_expires_at",
+        ),
+        Index(
+            "ix_recruitment_campaign_executions_workflow_dispatch",
+            "workflow_type",
             "status",
             "available_at",
             "lease_expires_at",
@@ -398,6 +456,12 @@ class RecruitmentCampaignExecutionStepRecord(Base):
         String, ForeignKey("recruitment_campaign_executions.id"), nullable=False
     )
     step_key: Mapped[str] = mapped_column(String, nullable=False)
+    step_order: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    dependencies_json: Mapped[str] = mapped_column(
+        Text, nullable=False, default="[]", server_default="[]"
+    )
     status: Mapped[str] = mapped_column(String, nullable=False, default="pending")
     attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     input_json: Mapped[str] = mapped_column(Text, nullable=False)
@@ -424,7 +488,7 @@ class RecruitmentCampaignExecutionStepRecord(Base):
     __table_args__ = (
         CheckConstraint(
             "status IN ('pending', 'running', 'completed', 'retryable_failure', "
-            "'needs_attention')",
+            "'needs_attention', 'failed', 'cancelled', 'skipped')",
             name="ck_recruitment_campaign_execution_steps_status",
         ),
         UniqueConstraint(
@@ -521,7 +585,7 @@ class RecruitmentApplicationRecord(Base):
     __table_args__ = (
         CheckConstraint(
             "status IN ('pending', 'running', 'retryable_failure', "
-            "'needs_review', 'needs_attention', 'failed')",
+            "'needs_review', 'needs_attention', 'failed', 'withdrawn', 'cancelled')",
             name="ck_recruitment_applications_status",
         ),
         CheckConstraint(
@@ -587,6 +651,26 @@ class CandidateCVDocumentRecord(Base):
     parsed_output_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     extracted_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     parse_error_code: Mapped[str | None] = mapped_column(String, nullable=True)
+    document_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default="1"
+    )
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0"
+    )
+    retry_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    queued_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    processing_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    ocr_status: Mapped[str] = mapped_column(
+        String, nullable=False, default="not_applicable", server_default="not_applicable"
+    )
+    ocr_provider_name: Mapped[str | None] = mapped_column(String, nullable=True)
+    ocr_provider_version: Mapped[str | None] = mapped_column(String, nullable=True)
+    ocr_confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    page_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(UTC), nullable=False
     )
@@ -596,12 +680,23 @@ class CandidateCVDocumentRecord(Base):
 
     __table_args__ = (
         CheckConstraint(
-            "parse_status IN ('pending', 'parsed', 'failed')",
+            "parse_status IN ('pending', 'queued', 'processing', 'ocr_required', "
+            "'partially_processed', 'parsed', 'failed', 'cancelled')",
             name="ck_candidate_cv_documents_parse_status",
         ),
         UniqueConstraint(
-            "organization_id", "application_id",
-            name="uq_candidate_cv_documents_org_application",
+            "organization_id",
+            "application_id",
+            "document_version",
+            name="uq_candidate_cv_documents_org_application_version",
+        ),
+        Index(
+            "uq_candidate_cv_documents_active",
+            "organization_id",
+            "application_id",
+            unique=True,
+            sqlite_where=text("is_active = 1"),
+            postgresql_where=text("is_active = true"),
         ),
         ForeignKeyConstraint(
             ["organization_id", "application_id"],
@@ -702,6 +797,13 @@ class CandidateCommunicationRecord(Base):
         String, ForeignKey("users.id"), nullable=True
     )
     approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    approved_subject: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    approved_body: Mapped[str | None] = mapped_column(Text, nullable=True)
+    approved_snapshot_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    rejection_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    candidate_response_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    candidate_response_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    candidate_response_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
     lease_token: Mapped[str | None] = mapped_column(String, nullable=True)
@@ -729,12 +831,14 @@ class CandidateCommunicationRecord(Base):
     __table_args__ = (
         CheckConstraint(
             "template_type IN ('interview_invitation', 'additional_information_request', "
-            "'status_update', 'rejection_notification')",
+            "'status_update', 'rejection_notification', 'interview_confirmation', "
+            "'interview_reschedule', 'interview_cancellation', 'interview_completion')",
             name="ck_candidate_communications_template_type",
         ),
         CheckConstraint(
-            "status IN ('draft', 'awaiting_approval', 'approved', 'sending', 'sent', "
-            "'retryable_failure', 'needs_attention', 'cancelled', 'simulated')",
+            "status IN ('draft', 'awaiting_approval', 'approved', 'rejected', 'sending', "
+            "'sent', 'delivered', 'retryable_failure', 'needs_attention', 'cancelled', "
+            "'simulated')",
             name="ck_candidate_communications_status",
         ),
         CheckConstraint(
@@ -742,7 +846,8 @@ class CandidateCommunicationRecord(Base):
             name="ck_candidate_communications_attempts",
         ),
         CheckConstraint(
-            "delivery_status IS NULL OR delivery_status IN ('simulated', 'sent', 'unknown')",
+            "delivery_status IS NULL OR delivery_status IN ('simulated', 'sent', 'delivered', "
+            "'bounced', 'permanent_failure', 'unknown')",
             name="ck_candidate_communications_delivery_status",
         ),
         CheckConstraint(
@@ -1227,6 +1332,68 @@ class InterviewScheduleEventRecord(Base):
     )
 
 
+class InterviewScheduleNotificationOutboxRecord(Base):
+    __tablename__ = "interview_schedule_notification_outbox"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    organization_id: Mapped[str] = mapped_column(String, nullable=False)
+    schedule_id: Mapped[str] = mapped_column(String, nullable=False)
+    event_id: Mapped[str] = mapped_column(
+        String, ForeignKey("interview_schedule_events.id"), nullable=False
+    )
+    notification_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    recipient_role: Mapped[str] = mapped_column(String(16), nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="pending", server_default="pending"
+    )
+    payload_json: Mapped[str] = mapped_column(
+        Text, nullable=False, default="{}", server_default="{}"
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(UTC), nullable=False
+    )
+    processed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "notification_type IN ('interview_invitation', "
+            "'slot_selection_confirmation', 'appointment_confirmation', "
+            "'cancellation', 'expiration', 'reschedule')",
+            name="ck_interview_schedule_notification_type",
+        ),
+        CheckConstraint(
+            "recipient_role IN ('candidate', 'recruiter')",
+            name="ck_interview_schedule_notification_recipient",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'recorded_offline', 'suppressed_erased')",
+            name="ck_interview_schedule_notification_status",
+        ),
+        UniqueConstraint(
+            "idempotency_key",
+            name="uq_interview_schedule_notification_idempotency",
+        ),
+        UniqueConstraint(
+            "event_id",
+            "recipient_role",
+            name="uq_interview_schedule_notification_event_recipient",
+        ),
+        ForeignKeyConstraint(
+            ["organization_id", "schedule_id"],
+            ["interview_schedules.organization_id", "interview_schedules.id"],
+            name="fk_interview_schedule_notification_schedule",
+        ),
+        Index(
+            "ix_interview_schedule_notification_dispatch",
+            "status",
+            "created_at",
+        ),
+    )
+
+
 class InterviewScheduleMutexRecord(Base):
     __tablename__ = "interview_schedule_mutex"
 
@@ -1269,6 +1436,21 @@ class InterviewRecord(Base):
     objective_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
     plan_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
     rubric_snapshot_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    evaluation_status: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="pending",
+        server_default="pending",
+    )
+    evaluation_finalized_by_user_id: Mapped[str | None] = mapped_column(
+        String, ForeignKey("users.id"), nullable=True
+    )
+    evaluation_finalized_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    evaluation_finalization_reason: Mapped[str | None] = mapped_column(
+        Text, nullable=True
+    )
     position: Mapped[str] = mapped_column(String, nullable=False)
     mode: Mapped[str] = mapped_column(String, nullable=False, default="text")
     current_question: Mapped[str] = mapped_column(String, nullable=False)
@@ -1277,6 +1459,11 @@ class InterviewRecord(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
 
     __table_args__ = (
+        CheckConstraint(
+            "evaluation_status IN ('pending', 'processing', 'completed', "
+            "'failed', 'stale', 'finalized')",
+            name="ck_interviews_evaluation_status",
+        ),
         UniqueConstraint("organization_id", "id", name="uq_interviews_org_id"),
         UniqueConstraint(
             "organization_id",
@@ -1330,6 +1517,7 @@ class InterviewTurnRecord(Base):
     status: Mapped[str] = mapped_column(String, nullable=False, default="received")
     question_id: Mapped[str | None] = mapped_column(String, ForeignKey("interview_questions.id"), nullable=True)
     candidate_answer: Mapped[str | None] = mapped_column(Text, nullable=True)
+    transcript_segments_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     version: Mapped[int] = mapped_column(Integer, default=1)
@@ -1418,7 +1606,7 @@ class InterviewAssessmentRecord(Base):
     interview_id: Mapped[str] = mapped_column(String, ForeignKey("interviews.id"), nullable=False, index=True)
     turn_id: Mapped[str] = mapped_column(String, ForeignKey("interview_turns.id"), nullable=False, index=True)
     competency: Mapped[str] = mapped_column(String, nullable=False)
-    score: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    score: Mapped[int | None] = mapped_column(Integer, nullable=True)
     status: Mapped[str] = mapped_column(String, nullable=False, default="not_assessed")
     evidence_strength: Mapped[str] = mapped_column(String, nullable=False, default="weak")
     confidence: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
@@ -1431,6 +1619,131 @@ class InterviewAssessmentRecord(Base):
 
     __table_args__ = (
         Index("ix_interview_assessments_interview_turn_competency", "interview_id", "turn_id", "competency", unique=True),
+    )
+
+
+class InterviewCriterionAssessmentRecord(Base):
+    """Immutable AI criterion assessment with a separate recruiter override."""
+
+    __tablename__ = "interview_criterion_assessments"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    interview_id: Mapped[str] = mapped_column(
+        String, ForeignKey("interviews.id"), nullable=False, index=True
+    )
+    turn_id: Mapped[str] = mapped_column(
+        String, ForeignKey("interview_turns.id"), nullable=False, index=True
+    )
+    question_id: Mapped[str | None] = mapped_column(
+        String, ForeignKey("interview_questions.id"), nullable=True
+    )
+    criterion_id: Mapped[str] = mapped_column(String, nullable=False)
+    criterion_name: Mapped[str] = mapped_column(String, nullable=False)
+    assessment_status: Mapped[str] = mapped_column(String, nullable=False)
+    evidence_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    explanation: Mapped[str] = mapped_column(Text, nullable=False)
+    evidence_verification_status: Mapped[str] = mapped_column(
+        String, nullable=False, default="unverified"
+    )
+    limitations_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    evaluator_type: Mapped[str] = mapped_column(String, nullable=False)
+    evaluator_version: Mapped[str] = mapped_column(String, nullable=False)
+    reviewed_status: Mapped[str | None] = mapped_column(String, nullable=True)
+    review_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reviewed_by_user_id: Mapped[str | None] = mapped_column(
+        String, ForeignKey("users.id"), nullable=True
+    )
+    reviewed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(UTC), nullable=False
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "assessment_status IN ('meets', 'partially_meets', 'does_not_meet', "
+            "'insufficient_evidence', 'not_applicable')",
+            name="ck_interview_criterion_assessment_status",
+        ),
+        CheckConstraint(
+            "reviewed_status IS NULL OR reviewed_status IN "
+            "('meets', 'partially_meets', 'does_not_meet', "
+            "'insufficient_evidence', 'not_applicable')",
+            name="ck_interview_criterion_reviewed_status",
+        ),
+        UniqueConstraint(
+            "interview_id",
+            "turn_id",
+            "criterion_id",
+            name="uq_interview_criterion_assessment_turn",
+        ),
+    )
+
+
+class RAGKnowledgeDocumentRecord(Base):
+    """Tenant-owned campaign document ingestion state; source binaries are not retained."""
+
+    __tablename__ = "rag_knowledge_documents"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    organization_id: Mapped[str] = mapped_column(
+        String, ForeignKey("organizations.id"), nullable=False
+    )
+    campaign_id: Mapped[str] = mapped_column(String, nullable=False)
+    source_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    content_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    version: Mapped[str] = mapped_column(String(64), nullable=False)
+    completed_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    parser_version: Mapped[str] = mapped_column(String, nullable=False)
+    status: Mapped[str] = mapped_column(
+        String, nullable=False, default="pending", server_default="pending"
+    )
+    processing_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    status_reason: Mapped[str | None] = mapped_column(String, nullable=True)
+    chunk_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    embedding_model: Mapped[str | None] = mapped_column(String, nullable=True)
+    embedding_dimension: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    embedding_version: Mapped[str | None] = mapped_column(String, nullable=True)
+    created_by_user_id: Mapped[str] = mapped_column(
+        String, ForeignKey("users.id"), nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(UTC), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(UTC),
+        onupdate=lambda: datetime.now(UTC),
+        nullable=False,
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["organization_id", "campaign_id"],
+            ["recruitment_campaigns.organization_id", "recruitment_campaigns.id"],
+            name="fk_rag_knowledge_documents_campaign_org",
+        ),
+        UniqueConstraint(
+            "organization_id",
+            "campaign_id",
+            "content_sha256",
+            name="uq_rag_knowledge_document_campaign_digest",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'processing', 'completed', 'failed')",
+            name="ck_rag_knowledge_documents_status",
+        ),
+        CheckConstraint("chunk_count >= 0", name="ck_rag_knowledge_documents_chunk_count"),
+        Index(
+            "ix_rag_knowledge_documents_campaign",
+            "organization_id",
+            "campaign_id",
+            "created_at",
+        ),
     )
 
 
@@ -1461,6 +1774,8 @@ class RAGDocumentRecord(Base):
     embedding_model: Mapped[str | None] = mapped_column(String, nullable=True)
     embedding_dimension: Mapped[int | None] = mapped_column(Integer, nullable=True)
     embedding_version: Mapped[str | None] = mapped_column(String, nullable=True)
+    page_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    section_heading: Mapped[str | None] = mapped_column(String(500), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC), onupdate=lambda: datetime.now(UTC))
 
@@ -1525,6 +1840,7 @@ engine_options = {
 }
 if database_url.startswith("postgresql"):
     engine_options.update(
+        poolclass=MetricsQueuePool,
         pool_size=settings.DB_POOL_SIZE,
         max_overflow=settings.DB_MAX_OVERFLOW,
         pool_timeout=settings.DB_POOL_TIMEOUT,
@@ -1532,6 +1848,79 @@ if database_url.startswith("postgresql"):
     )
 engine = create_engine(database_url, **engine_options)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+
+
+def _database_operation(statement: str) -> str:
+    first_word = statement.lstrip().split(maxsplit=1)
+    if not first_word:
+        return "other"
+    operation = first_word[0].lower()
+    return operation if operation in {"select", "insert", "update", "delete"} else "other"
+
+
+def _record_database_query(operation: str, outcome: str, started: float) -> None:
+    metrics.inc("database_queries_total", {"operation": operation, "outcome": outcome})
+    metrics.observe(
+        "database_query_duration_seconds",
+        perf_counter() - started,
+        {"operation": operation, "outcome": outcome},
+    )
+
+
+def _before_database_query(connection, cursor, statement, parameters, context, executemany) -> None:
+    context._ai_interviewer_query_started_at = perf_counter()
+    context._ai_interviewer_query_operation = _database_operation(statement)
+
+
+def _after_database_query(connection, cursor, statement, parameters, context, executemany) -> None:
+    started = getattr(context, "_ai_interviewer_query_started_at", None)
+    if started is not None:
+        _record_database_query(
+            getattr(context, "_ai_interviewer_query_operation", "other"),
+            "success",
+            started,
+        )
+
+
+def _database_error(exception_context) -> None:
+    if (
+        getattr(exception_context, "connection", None) is None
+        or getattr(exception_context, "connection_invalidated", False)
+        or getattr(exception_context, "is_disconnect", False)
+    ):
+        category = "connection"
+    else:
+        category = "query"
+    metrics.inc("database_failures_total", {"category": category})
+    execution_context = exception_context.execution_context
+    started = getattr(execution_context, "_ai_interviewer_query_started_at", None)
+    if started is not None:
+        _record_database_query(
+            getattr(execution_context, "_ai_interviewer_query_operation", "other"),
+            "error",
+            started,
+        )
+
+
+def _update_database_pool_gauge(*_args, **_kwargs) -> None:
+    checked_out = getattr(engine.pool, "checkedout", None)
+    if callable(checked_out):
+        metrics.set_gauge("database_pool_checked_out", float(checked_out()))
+
+
+def _update_database_pool_gauge_after_checkin(*_args, **_kwargs) -> None:
+    checked_out = getattr(engine.pool, "checkedout", None)
+    if callable(checked_out):
+        metrics.set_gauge(
+            "database_pool_checked_out", float(max(0, checked_out() - 1))
+        )
+
+
+event.listen(engine, "before_cursor_execute", _before_database_query)
+event.listen(engine, "after_cursor_execute", _after_database_query)
+event.listen(engine, "handle_error", _database_error)
+event.listen(engine.pool, "checkout", _update_database_pool_gauge)
+event.listen(engine.pool, "checkin", _update_database_pool_gauge_after_checkin)
 
 
 def init_db() -> None:

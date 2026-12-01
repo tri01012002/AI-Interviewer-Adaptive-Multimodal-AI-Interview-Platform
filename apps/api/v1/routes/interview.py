@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field
 
 from apps.api.middleware.rate_limit import interview_answer_rate_limit
+from evaluation.service import CriterionAssessmentStatus
 from services.interview_service import (
     CampaignInterviewNotReadyError,
     InterviewConflictError,
@@ -28,11 +29,19 @@ from services.support_access_audit import (
     persist_required_audit,
 )
 from services.tenant_authorization import TenantContext, tenant_context
+from utils import metrics
 
 router = APIRouter()
 
 service = InterviewService()
 report_service = ReportService()
+
+
+def _record_lifecycle_failure(operation: str, category: str) -> None:
+    metrics.inc(
+        "interview_lifecycle_failures_total",
+        {"operation": operation, "category": category},
+    )
 
 
 class InterviewStartRequest(BaseModel):
@@ -54,7 +63,20 @@ class InterviewAnswerRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     turn_id: str = Field(..., min_length=1)
-    answer: str = Field(..., min_length=1)
+    answer: str = Field(..., min_length=1, max_length=12000)
+
+
+class InterviewAssessmentOverrideRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reviewed_status: CriterionAssessmentStatus
+    reason: str = Field(..., min_length=1, max_length=2000)
+
+
+class InterviewEvaluationFinalizeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(..., min_length=1, max_length=2000)
 
 
 @router.post("/interview/start", tags=["Interview"])
@@ -74,6 +96,7 @@ async def start_interview(
             context.organization_id,
         )
     except InterviewNotFoundError as exc:
+        _record_lifecycle_failure("start", "not_found")
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Candidate not found") from exc
     return interview_view_for_role(state, context.role)
 
@@ -99,11 +122,13 @@ async def start_campaign_interview(
             organization_id=context.organization_id,
         )
     except CampaignInterviewNotReadyError as exc:
+        _record_lifecycle_failure("start_campaign", "conflict")
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(exc),
         ) from exc
     except InterviewNotFoundError as exc:
+        _record_lifecycle_failure("start_campaign", "not_found")
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Application not found",
@@ -131,17 +156,22 @@ async def submit_answer(
             context.organization_id,
         )
     except InterviewEvaluationError as exc:
+        _record_lifecycle_failure("answer", "evaluation")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Answer evaluation is temporarily unavailable; retry with the same turn_id.",
         ) from exc
     except InterviewForbiddenError as exc:
+        _record_lifecycle_failure("answer", "forbidden")
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     except (InterviewConflictError, InterviewProcessingError) as exc:
+        _record_lifecycle_failure("answer", "conflict")
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except InterviewUnavailableError as exc:
+        _record_lifecycle_failure("answer", "unavailable")
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     except InterviewNotFoundError as exc:
+        _record_lifecycle_failure("answer", "not_found")
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Interview not found") from exc
     return interview_view_for_role(state, context.role)
 
@@ -158,8 +188,69 @@ async def get_interview(
         context.organization_id,
     )
     if state is None:
+        _record_lifecycle_failure("get", "not_found")
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Interview not found")
     return interview_view_for_role(state, context.role)
+
+
+@router.post(
+    "/interview/{interview_id}/evaluation/assessments/{assessment_id}/override",
+    tags=["Interview"],
+)
+async def override_interview_assessment(
+    interview_id: str,
+    assessment_id: str,
+    payload: InterviewAssessmentOverrideRequest,
+    context: TenantContext = Depends(tenant_context),
+) -> dict[str, Any]:
+    try:
+        return service.override_criterion_assessment(
+            interview_id=interview_id,
+            assessment_id=assessment_id,
+            reviewed_status=payload.reviewed_status.value,
+            reason=payload.reason,
+            user_id=context.actor_user_id,
+            role=context.role,
+            organization_id=context.organization_id,
+        )
+    except InterviewForbiddenError as exc:
+        _record_lifecycle_failure("override", "forbidden")
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except InterviewConflictError as exc:
+        _record_lifecycle_failure("override", "conflict")
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except InterviewNotFoundError as exc:
+        _record_lifecycle_failure("override", "not_found")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Assessment not found") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+
+
+@router.post(
+    "/interview/{interview_id}/evaluation/finalize",
+    tags=["Interview"],
+)
+async def finalize_interview_evaluation(
+    interview_id: str,
+    payload: InterviewEvaluationFinalizeRequest,
+    context: TenantContext = Depends(tenant_context),
+) -> dict[str, Any]:
+    try:
+        return service.finalize_evaluation(
+            interview_id=interview_id,
+            reason=payload.reason,
+            user_id=context.actor_user_id,
+            role=context.role,
+            organization_id=context.organization_id,
+        )
+    except InterviewForbiddenError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except InterviewConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except InterviewNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Interview not found") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
 
 
 @router.get("/interviews", tags=["Interview"])
@@ -218,6 +309,7 @@ async def export_report(
         context.organization_id,
     )
     if state is None:
+        _record_lifecycle_failure("report", "not_found")
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Interview not found")
     report = report_service.build_report(
         state.get("candidate_id", "unknown"),

@@ -136,7 +136,7 @@ def test_deterministic_mock_outputs_are_labeled_and_reproducible():
     assert repeated["current_question"] == result["current_question"]
     assert evaluation.assessment.evaluator_type == "mock"
     assert evaluation.assessment.evaluator_version == "offline-fixture-v1"
-    assert evaluation.assessment.score == 0
+    assert evaluation.assessment.score is None
     assert "not a candidate assessment" in evaluation.assessment.rationale
 
 

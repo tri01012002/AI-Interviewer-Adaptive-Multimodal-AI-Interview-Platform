@@ -756,7 +756,7 @@ def test_empty_corpus_returns_no_results_and_chunk_ids_are_document_scoped():
     assert len(result.chunks) == 2
 
 
-def test_question_context_uses_answer_question_history_and_job_scope():
+def test_question_context_uses_question_history_not_raw_answer_and_job_scope():
     class CapturingRetriever:
         def retrieve(self, query, filters=None, top_k=5):
             self.query = query
@@ -783,7 +783,7 @@ def test_question_context_uses_answer_question_history_and_job_scope():
         difficulty="hard",
     )
 
-    assert "bounded queues" in retriever.query
+    assert "bounded queues" not in retriever.query
     assert "async service failure" in retriever.query
     assert "Describe your event loop" in retriever.query
     assert retriever.filters.job_id == "ai_engineer"

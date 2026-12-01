@@ -185,6 +185,7 @@ class OpenAIProvider:
                         "model": self.model,
                         "latency_ms": round((perf_counter() - started) * 1000, 2),
                         "retry_count": attempt,
+                        "provider_request_id": response.headers.get("x-request-id"),
                         "prompt_version": self.prompt_version,
                         "input_tokens": usage_fields.get("prompt_tokens"),
                         "output_tokens": usage_fields.get("completion_tokens"),

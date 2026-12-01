@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     API_HOST: str = "127.0.0.1"
     API_PORT: int = 8000
     API_PREFIX: str = "/api/v1"
+    API_WORKERS: int = Field(default=1, ge=1, le=32)
 
     # Frontend
     FRONTEND_URL: str = "http://localhost:3000"
@@ -52,7 +53,7 @@ class Settings(BaseSettings):
     # Security / rate limiting
     AUTH_RATE_LIMIT: int = 10
     INTERVIEW_RATE_LIMIT: int = 20
-    VOICE_RATE_LIMIT: int = 60
+    VOICE_RATE_LIMIT: int = Field(default=60, ge=1)
     LLM_JOB_RATE_LIMIT: int = 5
     # HTTP endpoint limits (fixed 60s window; see apps/api/middleware/rate_limit.py).
     # Redis backend when REDIS_URL is set, in-process memory only when it is empty.
@@ -101,6 +102,15 @@ class Settings(BaseSettings):
     EMBEDDING_DIMENSION: int = 1536
     EMBEDDING_TIMEOUT_SECONDS: float = 10.0
 
+    # Candidate document processing
+    CV_MAX_UPLOAD_BYTES: int = Field(default=10 * 1024 * 1024, gt=0)
+    CV_MAX_DOCUMENT_PAGES: int = Field(default=100, gt=0, le=500)
+    CV_MAX_EXTRACTED_CHARS: int = Field(default=200_000, gt=0, le=1_000_000)
+    CV_MAX_IMAGE_PIXELS: int = Field(default=40_000_000, gt=0)
+    CV_OCR_TIMEOUT_SECONDS: float = Field(default=30.0, gt=0, le=300)
+    OCR_PROVIDER: str = "none"
+    OCR_LANGUAGE: str = "eng"
+
     # Voice Services
     ELEVEN_LABS_API_KEY: str = Field(default="", repr=False)
     ELEVEN_LABS_VOICE_ID: str = "default"
@@ -118,16 +128,16 @@ class Settings(BaseSettings):
     VOICE_WS_MAX_MESSAGE_BYTES: int = 128 * 1024
     VOICE_WS_IDLE_TIMEOUT_SECONDS: int = 300
     VAD_PROVIDER: str = "fake"
-    STT_PROVIDER: str = "fake"
-    STT_MODEL: str = "local-fake"
+    STT_PROVIDER: str = "none"
+    STT_MODEL: str = "best"
     STT_TIMEOUT_SECONDS: float = 20.0
     STT_MAX_RETRIES: int = 1
     # AssemblyAI pre-recorded flow: poll interval (AssemblyAI allows 60 polls/min
     # per transcript, so >= 1s) and the total upload+transcribe+poll deadline.
     STT_POLL_INTERVAL_SECONDS: float = Field(default=1.0, ge=1.0, le=30.0)
     STT_TRANSCRIPT_DEADLINE_SECONDS: float = Field(default=60.0, gt=0, le=600.0)
-    TTS_PROVIDER: str = "fake"
-    TTS_MODEL: str = "local-fake"
+    TTS_PROVIDER: str = "none"
+    TTS_MODEL: str = "eleven_multilingual_v2"
     TTS_TIMEOUT_SECONDS: float = 20.0
     TTS_MAX_RETRIES: int = 1
     VOICE_TELEMETRY_ENABLED: bool = True
@@ -146,6 +156,12 @@ class Settings(BaseSettings):
     RERANKER_TOP_K: int = 3
     RERANKER_THRESHOLD: float = 0.5
     RAG_DEMO_CORPUS_VERSION: str = "demo-v1"
+    RAG_MAX_DOCUMENT_BYTES: int = Field(default=5 * 1024 * 1024, gt=0, le=25 * 1024 * 1024)
+    RAG_MAX_DOCUMENT_PAGES: int = Field(default=100, gt=0, le=500)
+    RAG_MAX_EXTRACTED_CHARS: int = Field(default=200_000, gt=0, le=1_000_000)
+    RAG_CHUNK_MAX_CHARS: int = Field(default=900, gt=100, le=4000)
+    RAG_CHUNK_OVERLAP_CHARS: int = Field(default=120, ge=0, le=1000)
+    RAG_INGESTION_LEASE_SECONDS: int = Field(default=300, ge=30, le=900)
 
     # Interview Configuration
     DEFAULT_INTERVIEW_DURATION: int = 1800  # 30 minutes

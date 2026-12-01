@@ -4,7 +4,11 @@ from __future__ import annotations
 
 
 class TTSService:
-    """Adapter interface for integrating an external TTS model later."""
+    """Unconfigured legacy adapter; the WebSocket provider path is authoritative."""
 
     async def synthesize(self, text: str) -> bytes:
-        return text.encode("utf-8")
+        if not text.strip():
+            return b""
+        from voice.real_providers import TTSProviderError
+
+        raise TTSProviderError("TTS_UNAVAILABLE", "Text-to-speech is not configured.")

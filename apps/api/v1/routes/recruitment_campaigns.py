@@ -2,16 +2,17 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile, status
 
 from apps.api.middleware.rate_limit import cv_upload_rate_limit
 from config import settings
 from services.candidate_application_service import (
     ApplicationResponse,
     ApplicationReviewRequest,
-    CandidateApplicationService,
+    ApplicationWithdrawalRequest,
     CampaignApplicationListItem,
     CandidateApplicationListItem,
+    CandidateApplicationService,
 )
 from services.candidate_availability_service import (
     AvailabilityRequestCreate,
@@ -23,10 +24,15 @@ from services.candidate_availability_service import (
 from services.candidate_communication_service import (
     CandidateCommunicationService,
     CommunicationDraftRequest,
+    CommunicationEditRequest,
     CommunicationReconciliationRequest,
+    CommunicationRejectionRequest,
     CommunicationResponse,
+    CommunicationResponseRequest,
 )
 from services.interview_scheduling_service import (
+    CandidateInterviewScheduleDetailResponse,
+    CandidateInterviewScheduleResponse,
     CompatibleSlotResponse,
     InterviewScheduleCancellation,
     InterviewScheduleDetailResponse,
@@ -45,12 +51,17 @@ from services.recruitment_campaign_service import (
     CampaignCreate,
     CampaignHiringOutcomeRequest,
     CampaignHiringOutcomeResponse,
-    CandidateCampaignResponse,
+    CampaignLifecycleRequest,
     CampaignObjectiveUpdate,
     CampaignProgressResponse,
     CampaignResponse,
     CampaignUpdate,
+    CandidateCampaignResponse,
     RecruitmentCampaignService,
+)
+from services.recruitment_workflow_engine import (
+    RecruitmentWorkflowHistoryResponse,
+    RecruitmentWorkflowResponse,
 )
 from services.tenant_authorization import TenantContext, tenant_context
 
@@ -174,6 +185,20 @@ async def record_campaign_hiring_outcome(
     )
 
 
+@router.post(
+    "/recruitment-campaigns/{campaign_id}/lifecycle",
+    response_model=CampaignResponse,
+)
+async def transition_campaign_lifecycle(
+    campaign_id: str,
+    payload: CampaignLifecycleRequest,
+    context: TenantContext = Depends(tenant_context),
+):
+    return RecruitmentCampaignService.transition_lifecycle(
+        campaign_id, context, payload
+    )
+
+
 @router.post("/recruitment-campaigns/{campaign_id}/requirements")
 async def set_requirements(
     campaign_id: str,
@@ -260,6 +285,111 @@ async def start_campaign_execution(
     return RecruitmentCampaignOrchestrator.start(campaign_id, context)
 
 
+@router.post(
+    "/recruitment-campaigns/{campaign_id}/workflows",
+    response_model=RecruitmentWorkflowResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def start_campaign_workflow(
+    campaign_id: str,
+    request: Request,
+    context: TenantContext = Depends(tenant_context),
+):
+    return RecruitmentCampaignOrchestrator.start_registered_workflow(
+        campaign_id,
+        context,
+        correlation_id=getattr(request.state, "request_id", None),
+    )
+
+
+@router.get(
+    "/recruitment-campaigns/{campaign_id}/workflows",
+    response_model=RecruitmentWorkflowHistoryResponse,
+)
+async def list_campaign_workflows(
+    campaign_id: str,
+    limit: int = 20,
+    offset: int = 0,
+    context: TenantContext = Depends(tenant_context),
+):
+    return RecruitmentCampaignOrchestrator.registered_workflow_history(
+        campaign_id,
+        context,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.get(
+    "/recruitment-campaigns/{campaign_id}/workflows/{workflow_id}",
+    response_model=RecruitmentWorkflowResponse,
+)
+async def get_campaign_workflow(
+    campaign_id: str,
+    workflow_id: str,
+    context: TenantContext = Depends(tenant_context),
+):
+    return RecruitmentCampaignOrchestrator.get_registered_workflow(
+        campaign_id, workflow_id, context
+    )
+
+
+@router.post(
+    "/recruitment-campaigns/{campaign_id}/workflows/{workflow_id}/pause",
+    response_model=RecruitmentWorkflowResponse,
+)
+async def pause_campaign_workflow(
+    campaign_id: str,
+    workflow_id: str,
+    context: TenantContext = Depends(tenant_context),
+):
+    return RecruitmentCampaignOrchestrator.pause_registered_workflow(
+        campaign_id, workflow_id, context
+    )
+
+
+@router.post(
+    "/recruitment-campaigns/{campaign_id}/workflows/{workflow_id}/resume",
+    response_model=RecruitmentWorkflowResponse,
+)
+async def resume_campaign_workflow(
+    campaign_id: str,
+    workflow_id: str,
+    context: TenantContext = Depends(tenant_context),
+):
+    return RecruitmentCampaignOrchestrator.resume_registered_workflow(
+        campaign_id, workflow_id, context
+    )
+
+
+@router.post(
+    "/recruitment-campaigns/{campaign_id}/workflows/{workflow_id}/retry",
+    response_model=RecruitmentWorkflowResponse,
+)
+async def retry_campaign_workflow(
+    campaign_id: str,
+    workflow_id: str,
+    context: TenantContext = Depends(tenant_context),
+):
+    return RecruitmentCampaignOrchestrator.retry_registered_workflow(
+        campaign_id, workflow_id, context
+    )
+
+
+@router.post(
+    "/recruitment-campaigns/{campaign_id}/workflows/{workflow_id}/cancel",
+    response_model=RecruitmentWorkflowResponse,
+)
+async def cancel_campaign_workflow(
+    campaign_id: str,
+    workflow_id: str,
+    context: TenantContext = Depends(tenant_context),
+):
+    return RecruitmentCampaignOrchestrator.cancel_registered_workflow(
+        campaign_id, workflow_id, context
+    )
+
+
 @router.get(
     "/recruitment-campaign-executions/{execution_id}",
     response_model=CampaignExecutionResponse,
@@ -296,7 +426,7 @@ async def submit_candidate_cv(
     if file.size is not None and file.size > settings.CV_MAX_UPLOAD_BYTES:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail="CV exceeds the maximum upload size",
+            detail={"code": "cv_too_large", "message": "CV exceeds the maximum upload size"},
         )
     content = await file.read(settings.CV_MAX_UPLOAD_BYTES + 1)
     return CandidateApplicationService.submit_cv(
@@ -338,6 +468,58 @@ async def get_recruitment_application(
     context: TenantContext = Depends(tenant_context),
 ):
     return CandidateApplicationService.get_application(application_id, context)
+
+
+@router.post(
+    "/recruitment-applications/{application_id}/withdraw",
+    response_model=ApplicationResponse,
+)
+async def withdraw_recruitment_application(
+    application_id: str,
+    payload: ApplicationWithdrawalRequest,
+    context: TenantContext = Depends(tenant_context),
+):
+    return CandidateApplicationService.withdraw_application(
+        application_id, context, payload
+    )
+
+
+@router.post(
+    "/recruitment-applications/{application_id}/rescreen",
+    response_model=ApplicationResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def rescreen_recruitment_application(
+    application_id: str,
+    context: TenantContext = Depends(tenant_context),
+):
+    return CandidateApplicationService.request_rescreen(application_id, context)
+
+
+@router.get("/recruitment-applications/{application_id}/cv/versions")
+async def list_recruitment_application_cv_versions(
+    application_id: str,
+    context: TenantContext = Depends(tenant_context),
+):
+    return CandidateApplicationService.list_cv_versions(application_id, context)
+
+
+@router.get("/recruitment-applications/{application_id}/cv/versions/{document_version}")
+async def download_recruitment_application_cv_version(
+    application_id: str,
+    document_version: int,
+    context: TenantContext = Depends(tenant_context),
+):
+    content, media_type, filename = CandidateApplicationService.get_cv(
+        application_id,
+        context,
+        document_version=document_version,
+    )
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={"Content-Disposition": f'inline; filename="{filename}"'},
+    )
 
 
 @router.get("/recruitment-applications/{application_id}/cv")
@@ -423,6 +605,34 @@ async def approve_candidate_communication(
     return CandidateCommunicationService.approve(communication_id, context)
 
 
+@router.patch(
+    "/candidate-communications/{communication_id}",
+    response_model=CommunicationResponse,
+)
+async def edit_candidate_communication(
+    communication_id: str,
+    payload: CommunicationEditRequest,
+    context: TenantContext = Depends(tenant_context),
+):
+    return CandidateCommunicationService.edit_draft(
+        communication_id, context, payload
+    )
+
+
+@router.post(
+    "/candidate-communications/{communication_id}/reject",
+    response_model=CommunicationResponse,
+)
+async def reject_candidate_communication(
+    communication_id: str,
+    payload: CommunicationRejectionRequest,
+    context: TenantContext = Depends(tenant_context),
+):
+    return CandidateCommunicationService.reject(
+        communication_id, context, payload
+    )
+
+
 @router.post(
     "/candidate-communications/{communication_id}/retry",
     response_model=CommunicationResponse,
@@ -457,6 +667,46 @@ async def cancel_candidate_communication(
     context: TenantContext = Depends(tenant_context),
 ):
     return CandidateCommunicationService.cancel(communication_id, context)
+
+
+@router.post(
+    "/candidate-communications/{communication_id}/dispatch",
+    response_model=CommunicationResponse,
+)
+async def dispatch_candidate_communication(
+    communication_id: str,
+    context: TenantContext = Depends(tenant_context),
+):
+    return CandidateCommunicationService.dispatch(communication_id, context)
+
+
+@router.get(
+    "/recruitment-applications/{application_id}/communications",
+    response_model=list[CommunicationResponse],
+)
+async def list_candidate_communications(
+    application_id: str,
+    limit: int = 50,
+    offset: int = 0,
+    context: TenantContext = Depends(tenant_context),
+):
+    return CandidateCommunicationService.list_for_application(
+        application_id, context, limit=limit, offset=offset
+    )
+
+
+@router.post(
+    "/candidate-communications/{communication_id}/respond",
+    response_model=CommunicationResponse,
+)
+async def respond_to_candidate_communication(
+    communication_id: str,
+    payload: CommunicationResponseRequest,
+    context: TenantContext = Depends(tenant_context),
+):
+    return CandidateCommunicationService.candidate_response(
+        communication_id, context, payload
+    )
 
 
 @router.post(
@@ -582,7 +832,7 @@ async def list_interview_schedules(
 
 @router.get(
     "/candidate/interview-schedules",
-    response_model=list[InterviewScheduleResponse],
+    response_model=list[CandidateInterviewScheduleResponse],
 )
 async def list_candidate_interview_schedules(
     context: TenantContext = Depends(tenant_context),
@@ -592,13 +842,26 @@ async def list_candidate_interview_schedules(
 
 @router.get(
     "/interview-schedules/{schedule_id}",
-    response_model=InterviewScheduleDetailResponse,
+    response_model=InterviewScheduleDetailResponse
+    | CandidateInterviewScheduleDetailResponse,
 )
 async def get_interview_schedule(
     schedule_id: str,
     context: TenantContext = Depends(tenant_context),
 ):
     return InterviewSchedulingService.get(schedule_id, context)
+
+
+@router.post(
+    "/interview-schedules/{schedule_id}/select",
+    response_model=CandidateInterviewScheduleResponse,
+)
+async def select_candidate_interview_schedule(
+    schedule_id: str,
+    payload: InterviewScheduleTransition,
+    context: TenantContext = Depends(tenant_context),
+):
+    return InterviewSchedulingService.select(schedule_id, context, payload)
 
 
 @router.post(
@@ -640,7 +903,7 @@ async def propose_interview_reschedule(
 
 @router.post(
     "/interview-schedules/{schedule_id}/cancel",
-    response_model=InterviewScheduleResponse,
+    response_model=InterviewScheduleResponse | CandidateInterviewScheduleResponse,
 )
 async def cancel_interview_schedule(
     schedule_id: str,

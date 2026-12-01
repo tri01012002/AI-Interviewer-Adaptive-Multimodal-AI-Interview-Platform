@@ -3,25 +3,40 @@ cancel resets binary utterance, clean normal disconnect. Fake providers only."""
 from __future__ import annotations
 
 import base64
+import json
 import logging
 import threading
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 
 from apps.api.main import app
+from apps.api.middleware.rate_limit import endpoint_rate_limiter
 from apps.api.websocket import interview as ws_module
+from config import settings
+from infrastructure.rate_limiter import InMemoryFixedWindowCounter
+from services.database import (
+    InterviewCriterionAssessmentRecord,
+    InterviewTurnRecord,
+    SessionLocal,
+)
 from tests.unit.tenant_test_utils import (
     create_candidate_through_invitation,
     create_tenant,
     start_interview,
 )
+from voice.contracts import TranscriptSegment
+from voice.providers import FakeSTTProvider, FakeTTSProvider, FakeVADProvider
 
 SAFETY_SECONDS = 10.0
 
 
 @pytest.fixture
-def client():
+def client(monkeypatch):
+    monkeypatch.setattr(settings, "VOICE_ENABLED", True)
+    monkeypatch.setattr(settings, "STT_PROVIDER", "fake")
+    monkeypatch.setattr(settings, "TTS_PROVIDER", "fake")
     with TestClient(app) as test_client:
         yield test_client
 
@@ -49,7 +64,7 @@ def send_utterance(socket, utterance_id: str) -> None:
         "type": "audio.chunk",
         "utterance_id": utterance_id,
         "audio_format": "pcm_s16le/16000/1",
-        "audio_base64": base64.b64encode(b"pcm").decode("ascii"),
+        "audio_base64": base64.b64encode(b"\x00\x00").decode("ascii"),
     })
     assert socket.receive_json()["type"] == "transcript.partial"
 
@@ -160,6 +175,57 @@ def test_disconnect_during_answer_processing_completes_turn_quietly(client, voic
     assert noisy == []
 
 
+def test_voice_answer_rate_limit_rejects_later_transcription(client, voice_target, monkeypatch):
+    url, organization_id = voice_target
+    monkeypatch.setattr(settings, "VOICE_RATE_LIMIT", 1)
+    endpoint_rate_limiter.set_backend(InMemoryFixedWindowCounter())
+
+    websocket_cm, socket = connect(client, url, organization_id)
+    try:
+        send_utterance(socket, "ws-rate-1")
+        socket.send_json({"type": "audio.end", "utterance_id": "ws-rate-1"})
+        first_answer = receive_until(socket, "tts.completed")
+        assert first_answer[-1]["type"] == "tts.completed"
+
+        send_utterance(socket, "ws-rate-2")
+        socket.send_json({"type": "audio.end", "utterance_id": "ws-rate-2"})
+        limited = socket.receive_json()
+        assert limited["type"] == "error"
+        assert limited["code"] == "VOICE_RATE_LIMITED"
+        assert limited["retryable"] is True
+    finally:
+        try:
+            websocket_cm.__exit__(None, None, None)
+        finally:
+            endpoint_rate_limiter.set_backend(None)
+
+
+def test_voice_answer_fails_closed_when_rate_limit_backend_is_unavailable(
+    client, voice_target, monkeypatch
+):
+    class BrokenBackend:
+        def hit(self, key, limit, window_seconds):
+            raise ConnectionError("synthetic backend outage")
+
+    url, organization_id = voice_target
+    monkeypatch.setattr(settings, "RATE_LIMIT_FAIL_OPEN", False)
+    endpoint_rate_limiter.set_backend(BrokenBackend())
+
+    websocket_cm, socket = connect(client, url, organization_id)
+    try:
+        send_utterance(socket, "ws-rate-outage")
+        socket.send_json({"type": "audio.end", "utterance_id": "ws-rate-outage"})
+        unavailable = socket.receive_json()
+        assert unavailable["type"] == "error"
+        assert unavailable["code"] == "VOICE_BUSY"
+        assert unavailable["retryable"] is True
+    finally:
+        try:
+            websocket_cm.__exit__(None, None, None)
+        finally:
+            endpoint_rate_limiter.set_backend(None)
+
+
 def test_cancel_resets_binary_utterance(client, voice_target):
     url, organization_id = voice_target
     websocket_cm, socket = connect(client, url, organization_id)
@@ -201,3 +267,58 @@ def test_normal_disconnect_is_not_logged_as_error(client, voice_target, caplog):
         assert probe.receive_json()["type"] == "session.ready"
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
     assert not any("Voice session error" in r.getMessage() for r in caplog.records)
+
+
+def test_voice_transcript_segments_persist_with_the_evaluated_turn(
+    client, voice_target, monkeypatch
+):
+    url, organization_id = voice_target
+    answer = "I used Python to process messages with a bounded queue."
+    segments = [
+        TranscriptSegment(text="Python", start_ms=120, end_ms=440, confidence=0.94),
+        TranscriptSegment(text="bounded", start_ms=2100, end_ms=2470, confidence=0.91),
+    ]
+    monkeypatch.setattr(
+        ws_module,
+        "create_providers",
+        lambda: (
+            FakeVADProvider(),
+            FakeSTTProvider(final_text=answer, segments=segments, confidence=0.89),
+            FakeTTSProvider(),
+        ),
+    )
+    websocket_cm, socket = connect(client, url, organization_id)
+    try:
+        send_utterance(socket, "voice-evidence-1")
+        socket.send_json({"type": "audio.end", "utterance_id": "voice-evidence-1"})
+        events = receive_until(socket, "tts.completed")
+        transcript = next(event for event in events if event["type"] == "transcript.final")
+        assert transcript["text"] == answer
+        assert transcript["provider"] == "fake"
+        assert transcript["model"] == "deterministic-fake"
+        assert transcript["confidence"] == 0.89
+        assert transcript["segments"][0]["start_ms"] == 120
+
+        with SessionLocal() as session:
+            turn = session.execute(
+                select(InterviewTurnRecord).where(
+                    InterviewTurnRecord.interview_id == url.split("/")[3].split("?")[0],
+                    InterviewTurnRecord.turn_id == "voice-evidence-1",
+                )
+            ).scalar_one()
+            criterion_assessments = session.execute(
+                select(InterviewCriterionAssessmentRecord).where(
+                    InterviewCriterionAssessmentRecord.interview_id == turn.interview_id,
+                    InterviewCriterionAssessmentRecord.turn_id == turn.id,
+                )
+            ).scalars().all()
+
+        assert turn.candidate_answer == answer
+        assert turn.question_id is not None
+        assert json.loads(turn.transcript_segments_json) == [
+            segment.model_dump() for segment in segments
+        ]
+        assert criterion_assessments
+        assert all(item.question_id == turn.question_id for item in criterion_assessments)
+    finally:
+        websocket_cm.__exit__(None, None, None)

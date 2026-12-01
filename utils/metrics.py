@@ -78,7 +78,12 @@ _LLM_ERROR_CATEGORIES = _allow(
     NONE, "auth", "rate_limited", "server_error", "timeout", "network", "invalid_response", "http_error"
 )
 _OUTCOMES_OK_ERROR = _allow("success", "error")
-_WORK_KINDS = _allow("campaign_execution", "candidate_application", "candidate_communication")
+_WORK_KINDS = _allow(
+    "campaign_execution",
+    "campaign_workflow",
+    "candidate_application",
+    "candidate_communication",
+)
 _VOICE_PROVIDERS = _allow("fake", "assemblylabs", "elevenlabs")
 _VOICE_ERROR_CODES = _allow(
     "STT_PROVIDER_ERROR",
@@ -89,6 +94,9 @@ _VOICE_ERROR_CODES = _allow(
     "TTS_TIMEOUT",
     "TTS_RATE_LIMITED",
 )
+_DATABASE_OPERATIONS = _allow("select", "insert", "update", "delete", "other")
+_DATABASE_FAILURES = _allow("connection", "pool_exhaustion", "query")
+_REDIS_OPERATIONS = _allow("ping", "get", "set", "delete", "ttl", "incr", "eval", "rate_limit", "other")
 
 
 @dataclass(frozen=True)
@@ -117,7 +125,7 @@ METRIC_SPECS: dict[str, MetricSpec] = {
         "counter",
         "Endpoint rate-limit decisions.",
         {
-            "scope": _allow("interview_answer", "cv_upload", "login"),
+            "scope": _allow("interview_answer", "voice_answer", "cv_upload", "login"),
             "outcome": _allow("allowed", "limited", "backend_error"),
         },
     ),
@@ -228,13 +236,101 @@ METRIC_SPECS: dict[str, MetricSpec] = {
     "dependency_up": MetricSpec(
         "gauge",
         "1 when the last readiness probe of the dependency succeeded, else 0.",
-        {"dependency": _allow("database", "redis")},
+        {"dependency": _allow("database", "redis", "campaign_worker")},
     ),
     "dependency_check_duration_seconds": MetricSpec(
         "histogram",
         "Readiness probe latency per dependency.",
-        {"dependency": _allow("database", "redis")},
+        {"dependency": _allow("database", "redis", "campaign_worker")},
         _LATENCY_BUCKETS,
+    ),
+    # Database (services/database.py SQLAlchemy engine events)
+    "database_queries_total": MetricSpec(
+        "counter",
+        "Database statements completed by operation and outcome.",
+        {"operation": _DATABASE_OPERATIONS, "outcome": _OUTCOMES_OK_ERROR},
+    ),
+    "database_query_duration_seconds": MetricSpec(
+        "histogram",
+        "Database statement execution latency.",
+        {"operation": _DATABASE_OPERATIONS, "outcome": _OUTCOMES_OK_ERROR},
+        _LATENCY_BUCKETS,
+    ),
+    "database_failures_total": MetricSpec(
+        "counter",
+        "Database query, connection, and pool exhaustion failures.",
+        {"category": _DATABASE_FAILURES},
+    ),
+    "database_pool_checked_out": MetricSpec(
+        "gauge",
+        "Current checked-out SQLAlchemy pool connections when supported by the pool.",
+    ),
+    # Redis (infrastructure/redis_store.py and endpoint rate limits)
+    "redis_operations_total": MetricSpec(
+        "counter",
+        "Redis operations by operation and outcome.",
+        {"operation": _REDIS_OPERATIONS, "outcome": _OUTCOMES_OK_ERROR},
+    ),
+    "redis_operation_duration_seconds": MetricSpec(
+        "histogram",
+        "Redis operation latency.",
+        {"operation": _REDIS_OPERATIONS, "outcome": _OUTCOMES_OK_ERROR},
+        _LATENCY_BUCKETS,
+    ),
+    "redis_failures_total": MetricSpec(
+        "counter",
+        "Failed Redis operations by bounded operation type.",
+        {"operation": _REDIS_OPERATIONS},
+    ),
+    # RAG ingestion (rag/ingestion/service.py)
+    "rag_ingestions_total": MetricSpec(
+        "counter",
+        "RAG document ingestion outcomes.",
+        {"outcome": _allow("success", "duplicate", "error")},
+    ),
+    "rag_ingestion_duration_seconds": MetricSpec(
+        "histogram",
+        "RAG document ingestion latency.",
+        {"outcome": _allow("success", "duplicate", "error")},
+        _SLOW_BUCKETS,
+    ),
+    # Voice WebSocket and input validation (voice/session.py)
+    "voice_websocket_connections_total": MetricSpec(
+        "counter",
+        "Authorized voice WebSocket sessions started.",
+    ),
+    "voice_websocket_disconnections_total": MetricSpec(
+        "counter",
+        "Voice WebSocket sessions ended by disconnect, server close, or error.",
+        {"outcome": _allow("client_disconnect", "server_close", "error")},
+    ),
+    "voice_audio_validation_failures_total": MetricSpec(
+        "counter",
+        "Rejected voice audio inputs by validation reason.",
+        {
+            "reason": _allow(
+                "missing_audio",
+                "unsupported_format",
+                "invalid_base64",
+                "chunk_too_large",
+                "invalid_pcm",
+                "buffer_overflow",
+                "utterance_too_long",
+            )
+        },
+    ),
+    # Interview lifecycle (apps/api/v1/routes/interview.py)
+    "interview_lifecycle_failures_total": MetricSpec(
+        "counter",
+        "Interview API failures by bounded operation and category.",
+        {
+            "operation": _allow(
+                "start", "start_campaign", "answer", "get", "override", "report"
+            ),
+            "category": _allow(
+                "evaluation", "forbidden", "conflict", "unavailable", "not_found"
+            ),
+        },
     ),
 }
 

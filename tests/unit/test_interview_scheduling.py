@@ -12,12 +12,19 @@ from sqlalchemy import select
 from apps.api.main import app
 from config import settings
 from services.candidate_application_service import CandidateApplicationService
+from services.candidate_availability_service import CandidateAvailabilityService
+from services.candidate_communication_service import CandidateCommunicationService
 from services.database import (
     AccessAuditRecord,
     InterviewScheduleEventRecord,
+    InterviewScheduleNotificationOutboxRecord,
     InterviewScheduleRecord,
     InterviewScheduleReservationRecord,
     SessionLocal,
+)
+from services.interview_scheduling_service import InterviewSchedulingService
+from services.recruitment_campaign_orchestrator import (
+    RecruitmentCampaignOrchestrator,
 )
 from services.recruitment_campaign_worker import RecruitmentCampaignWorker
 from tests.unit.tenant_test_utils import (
@@ -223,6 +230,190 @@ def test_schedule_requires_reviewed_availability_and_confirms_internal_reservati
         "interview_schedule_submitted",
         "interview_schedule_confirmed_internal",
     }
+
+
+def test_candidate_selects_offered_slot_with_idempotent_outbox_and_safe_views(
+    client, tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr(settings, "CV_STORAGE_PATH", str(tmp_path))
+    tenant, _, candidate_headers, campaign_id, application_id = _screened_application(
+        client, tmp_path, monkeypatch
+    )
+    starts = _future_local_slots(2)
+    request_id = _candidate_response(
+        client,
+        tenant,
+        candidate_headers,
+        campaign_id,
+        application_id,
+        starts=starts,
+    )
+    pending = []
+    for window_index in range(2):
+        proposal = _proposal(
+            client,
+            tenant,
+            campaign_id,
+            application_id,
+            request_id,
+            window_index=window_index,
+            key=f"candidate-choice-{window_index:02d}",
+        )
+        assert proposal.status_code == 201, proposal.text
+        pending.append(_submit(client, tenant, proposal.json()).json())
+
+    candidate_headers = _headers(tenant, candidate_headers)
+    offers = client.get(
+        "/api/v1/candidate/interview-schedules",
+        headers=candidate_headers,
+    )
+    assert offers.status_code == 200, offers.text
+    assert {item["id"] for item in offers.json()} == {
+        item["id"] for item in pending
+    }
+    assert all(item["can_select"] for item in offers.json())
+    assert not {
+        "candidate_id",
+        "availability_request_id",
+        "interviewer_user_id",
+        "exclusive_resources",
+        "reservation_token",
+        "cancellation_reason",
+    }.intersection(offers.json()[0])
+
+    _, other_candidate_headers, _, _ = create_candidate_through_invitation(
+        client, tenant
+    )
+    foreign_selection = client.post(
+        f"/api/v1/interview-schedules/{pending[0]['id']}/select",
+        json={"expected_version": pending[0]["version"]},
+        headers=_headers(tenant, other_candidate_headers),
+    )
+    assert foreign_selection.status_code == 404
+
+    selected = client.post(
+        f"/api/v1/interview-schedules/{pending[0]['id']}/select",
+        json={"expected_version": pending[0]["version"]},
+        headers=candidate_headers,
+    )
+    assert selected.status_code == 200, selected.text
+    assert selected.json()["status"] == "confirmed_internal"
+    assert selected.json()["can_select"] is False
+    assert not {
+        "candidate_id",
+        "availability_request_id",
+        "interviewer_user_id",
+        "exclusive_resources",
+        "reservation_token",
+        "cancellation_reason",
+    }.intersection(selected.json())
+
+    replay = client.post(
+        f"/api/v1/interview-schedules/{pending[0]['id']}/select",
+        json={"expected_version": pending[0]["version"]},
+        headers=candidate_headers,
+    )
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["id"] == selected.json()["id"]
+
+    candidate_detail = client.get(
+        f"/api/v1/interview-schedules/{pending[0]['id']}",
+        headers=candidate_headers,
+    )
+    assert candidate_detail.status_code == 200, candidate_detail.text
+    assert all(
+        set(event) == {"event_type", "outcome", "created_at"}
+        for event in candidate_detail.json()["events"]
+    )
+    candidate_confirm = _confirm(
+        client, tenant, selected.json(), headers=candidate_headers
+    )
+    assert candidate_confirm.status_code == 403
+
+    with SessionLocal() as session:
+        reservation_count = len(
+            session.execute(
+                select(InterviewScheduleReservationRecord.id).where(
+                    InterviewScheduleReservationRecord.schedule_id == pending[0]["id"]
+                )
+            ).scalars().all()
+        )
+        outbox = session.execute(
+            select(InterviewScheduleNotificationOutboxRecord).where(
+                InterviewScheduleNotificationOutboxRecord.schedule_id.in_(
+                    [item["id"] for item in pending]
+                )
+            )
+        ).scalars().all()
+        candidate_action_count = len(
+            session.execute(
+                select(AccessAuditRecord.id).where(
+                    AccessAuditRecord.resource_id == pending[0]["id"],
+                    AccessAuditRecord.action == "interview_schedule_candidate_selected",
+                )
+            ).scalars().all()
+        )
+    assert reservation_count == 2
+    assert candidate_action_count == 1
+    assert len({item.idempotency_key for item in outbox}) == len(outbox)
+    assert {item.notification_type for item in outbox} >= {
+        "interview_invitation",
+        "slot_selection_confirmation",
+        "appointment_confirmation",
+    }
+    assert all(item.payload_json == "{}" for item in outbox)
+
+    processed_count = InterviewSchedulingService.process_notification_outbox_once(
+        limit=100
+    )
+    assert processed_count >= len(outbox)
+    assert InterviewSchedulingService.process_notification_outbox_once(limit=100) == 0
+    with SessionLocal() as session:
+        processed = session.execute(
+            select(InterviewScheduleNotificationOutboxRecord.status).where(
+                InterviewScheduleNotificationOutboxRecord.schedule_id.in_(
+                    [item["id"] for item in pending]
+                )
+            )
+        ).scalars().all()
+        still_pending = session.get(InterviewScheduleRecord, pending[1]["id"])
+    assert set(processed) == {"recorded_offline"}
+    assert still_pending is not None and still_pending.status == "pending_confirmation"
+
+
+def test_campaign_worker_processes_offline_schedule_notification_outbox(
+    client, monkeypatch
+):
+    monkeypatch.setattr(
+        RecruitmentCampaignOrchestrator, "dispatch_once", lambda **kwargs: []
+    )
+    monkeypatch.setattr(
+        RecruitmentCampaignOrchestrator,
+        "dispatch_registered_workflows_once",
+        lambda **kwargs: [],
+    )
+    monkeypatch.setattr(
+        RecruitmentCampaignOrchestrator,
+        "advance_eligible_applications",
+        lambda limit: [],
+    )
+    monkeypatch.setattr(
+        CandidateApplicationService, "discover_eligible", lambda limit: []
+    )
+    monkeypatch.setattr(
+        CandidateCommunicationService, "discover_eligible", lambda limit: []
+    )
+    monkeypatch.setattr(CandidateAvailabilityService, "expire_due", lambda limit: 0)
+    monkeypatch.setattr(InterviewSchedulingService, "expire_due", lambda limit: 0)
+    calls = []
+    monkeypatch.setattr(
+        InterviewSchedulingService,
+        "process_notification_outbox_once",
+        lambda **kwargs: calls.append(kwargs) or 1,
+    )
+
+    assert RecruitmentCampaignWorker(concurrency=1).dispatch_once() == []
+    assert calls == [{"limit": 100}]
 
 
 def test_overlapping_reservations_are_serialized_and_idempotent(client, tmp_path, monkeypatch):
@@ -488,6 +679,15 @@ def test_reschedule_preserves_old_reservation_until_replacement_commits(
     assert confirmed.status_code == 200, confirmed.text
     assert confirmed.json()["status"] == "confirmed_internal"
     with SessionLocal() as session:
+        reschedule_notifications = session.execute(
+            select(InterviewScheduleNotificationOutboxRecord.notification_type).where(
+                InterviewScheduleNotificationOutboxRecord.schedule_id.in_(
+                    [old["id"], pending["id"]]
+                )
+            )
+        ).scalars().all()
+    assert "reschedule" in reschedule_notifications
+    with SessionLocal() as session:
         old_record = session.get(InterviewScheduleRecord, old["id"])
         new_claims = session.execute(
             select(InterviewScheduleReservationRecord).where(
@@ -566,9 +766,90 @@ def test_cancellation_expiration_tenant_isolation_and_paused_worker_recovery(
     )
     assert cancellation.status_code == 200, cancellation.text
     assert cancellation.json()["status"] == "cancelled"
+    repeated_cancellation = client.post(
+        f"/api/v1/interview-schedules/{new_pending['id']}/cancel",
+        json={
+            "expected_version": confirmed.json()["version"],
+            "reason": "Repeated synthetic cancellation",
+        },
+        headers=_headers(tenant, candidate_headers),
+    )
+    assert repeated_cancellation.status_code == 200
+    assert repeated_cancellation.json()["version"] == cancellation.json()["version"]
     with SessionLocal() as session:
         assert session.scalar(
             select(InterviewScheduleReservationRecord.id).where(
                 InterviewScheduleReservationRecord.schedule_id == new_pending["id"]
             )
         ) is None
+        notification_types = session.execute(
+            select(InterviewScheduleNotificationOutboxRecord.notification_type).where(
+                InterviewScheduleNotificationOutboxRecord.schedule_id.in_(
+                    [pending["id"], new_pending["id"]]
+                )
+            )
+        ).scalars().all()
+        cancellation_event_count = session.execute(
+            select(InterviewScheduleEventRecord.id).where(
+                InterviewScheduleEventRecord.schedule_id == new_pending["id"],
+                InterviewScheduleEventRecord.event_type == "schedule_cancelled",
+            )
+        ).scalars().all()
+    assert "expiration" in notification_types
+    assert "cancellation" in notification_types
+    assert len(cancellation_event_count) == 1
+
+
+def test_failed_reservation_commit_rolls_back_schedule_claims_and_notifications(
+    client, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(settings, "CV_STORAGE_PATH", str(tmp_path))
+    tenant, _, candidate_headers, campaign_id, application_id = _screened_application(
+        client, tmp_path, monkeypatch
+    )
+    _, pending = _full_schedule_flow(
+        client, tenant, candidate_headers, campaign_id, application_id
+    )
+    original_event = InterviewSchedulingService._event
+
+    def fail_after_confirmation_event(
+        session, schedule, actor_id, event_type, outcome, now, details=None
+    ):
+        original_event(session, schedule, actor_id, event_type, outcome, now, details)
+        if event_type == "reservation_confirmed_internal":
+            raise RuntimeError("synthetic commit failure")
+
+    monkeypatch.setattr(
+        InterviewSchedulingService,
+        "_event",
+        staticmethod(fail_after_confirmation_event),
+    )
+    with pytest.raises(RuntimeError, match="synthetic commit failure"):
+        _confirm(client, tenant, pending)
+
+    with SessionLocal() as session:
+        schedule = session.get(InterviewScheduleRecord, pending["id"])
+        claims = session.execute(
+            select(InterviewScheduleReservationRecord.id).where(
+                InterviewScheduleReservationRecord.schedule_id == pending["id"]
+            )
+        ).scalars().all()
+        confirmed_events = session.execute(
+            select(InterviewScheduleEventRecord.id).where(
+                InterviewScheduleEventRecord.schedule_id == pending["id"],
+                InterviewScheduleEventRecord.event_type
+                == "reservation_confirmed_internal",
+            )
+        ).scalars().all()
+        confirmation_notifications = session.execute(
+            select(InterviewScheduleNotificationOutboxRecord.id).where(
+                InterviewScheduleNotificationOutboxRecord.schedule_id
+                == pending["id"],
+                InterviewScheduleNotificationOutboxRecord.notification_type
+                == "appointment_confirmation",
+            )
+        ).scalars().all()
+    assert schedule is not None and schedule.status == "pending_confirmation"
+    assert claims == []
+    assert confirmed_events == []
+    assert confirmation_notifications == []

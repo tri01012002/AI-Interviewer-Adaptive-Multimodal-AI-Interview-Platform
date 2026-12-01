@@ -4,6 +4,7 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.exc import IntegrityError
 
 from alembic import command
 from alembic.config import Config
@@ -55,7 +56,89 @@ def test_candidate_invitation_migration_preserves_legacy_profiles(monkeypatch):
                 },
             )
 
+        command.upgrade(config, "g24_voice_transcript_segments")
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO recruitment_campaign_executions "
+                    "(id, campaign_id, organization_id, requested_by_user_id, status, "
+                    "attempt_count, max_attempts, created_at, updated_at) "
+                    "VALUES ('legacy-execution', 'legacy-campaign', 'legacy-org', "
+                    "'legacy-user', 'completed', 2, 3, :created_at, :updated_at)"
+                ),
+                {"created_at": now, "updated_at": now},
+            )
         command.upgrade(config, "head")
+        assert "interview_schedule_notification_outbox" in inspect(
+            engine
+        ).get_table_names()
+        with engine.connect() as connection:
+            legacy_execution = connection.execute(
+                text(
+                    "SELECT campaign_id, organization_id, status, attempt_count, "
+                    "workflow_type, idempotency_key "
+                    "FROM recruitment_campaign_executions WHERE id = 'legacy-execution'"
+                )
+            ).one()
+        assert legacy_execution == (
+            "legacy-campaign",
+            "legacy-org",
+            "completed",
+            2,
+            "campaign_lifecycle",
+            "campaign-lifecycle:legacy-campaign",
+        )
+
+        with pytest.raises(IntegrityError):
+            with engine.begin() as connection:
+                connection.execute(
+                    text(
+                        "INSERT INTO recruitment_campaign_executions "
+                        "(id, campaign_id, organization_id, requested_by_user_id, status, "
+                        "created_at, updated_at) VALUES "
+                        "('invalid-execution', 'legacy-campaign', 'legacy-org', "
+                        "'legacy-user', 'invalid', :created_at, :updated_at)"
+                    ),
+                    {"created_at": now, "updated_at": now},
+                )
+        with pytest.raises(IntegrityError):
+            with engine.begin() as connection:
+                connection.execute(
+                    text(
+                        "INSERT INTO recruitment_campaign_execution_steps "
+                        "(id, execution_id, step_key, status, input_json, created_at, "
+                        "updated_at) VALUES ('invalid-step', 'legacy-execution', "
+                        "'invalid-step', 'invalid', '{}', :created_at, :updated_at)"
+                    ),
+                    {"created_at": now, "updated_at": now},
+                )
+
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO recruitment_campaign_executions "
+                    "(id, campaign_id, organization_id, requested_by_user_id, status, "
+                    "workflow_type, idempotency_key, created_at, updated_at) "
+                    "VALUES ('readiness-execution', 'legacy-campaign', 'legacy-org', "
+                    "'legacy-user', 'pending', 'campaign_readiness', "
+                    "'test-readiness-workflow', :created_at, :updated_at)"
+                ),
+                {"created_at": now, "updated_at": now},
+            )
+        with pytest.raises(RuntimeError, match="Cannot downgrade g25"):
+            command.downgrade(config, "g24_voice_transcript_segments")
+        with engine.connect() as connection:
+            assert connection.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one() == "g25_campaign_workflow_registry"
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "DELETE FROM recruitment_campaign_executions "
+                    "WHERE id = 'readiness-execution'"
+                )
+            )
+
         command.downgrade(config, "a4d2_resource_ownership")
         command.upgrade(config, "head")
 
@@ -134,7 +217,7 @@ def test_candidate_invitation_migration_preserves_legacy_profiles(monkeypatch):
         )
         assert verified_at is None
         assert invitation_count == 0
-        assert revision == "g21_candidate_legal_hold"
+        assert revision == "g26_interview_schedule_notification_outbox"
         version_column = next(
             column
             for column in inspect(engine).get_columns("alembic_version")
@@ -147,6 +230,11 @@ def test_candidate_invitation_migration_preserves_legacy_profiles(monkeypatch):
             "status",
             "lease_expires_at",
             "available_at",
+            "workflow_type",
+            "workflow_version",
+            "idempotency_key",
+            "approval_reference_json",
+            "correlation_id",
         } <= execution_columns
         assert {
             "recruitment_campaign_worker_control",

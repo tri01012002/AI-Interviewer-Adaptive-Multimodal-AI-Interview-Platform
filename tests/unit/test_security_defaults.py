@@ -11,6 +11,8 @@ def test_settings_do_not_enable_known_password_admin_bootstrap_by_default(monkey
     monkeypatch.delenv("BOOTSTRAP_ADMIN_PASSWORD", raising=False)
     monkeypatch.delenv("LLM_PROVIDER", raising=False)
     monkeypatch.delenv("EMBEDDING_PROVIDER", raising=False)
+    monkeypatch.delenv("STT_PROVIDER", raising=False)
+    monkeypatch.delenv("TTS_PROVIDER", raising=False)
 
     settings = Settings(_env_file=None)
 
@@ -20,6 +22,8 @@ def test_settings_do_not_enable_known_password_admin_bootstrap_by_default(monkey
     assert settings.BOOTSTRAP_ADMIN_PASSWORD == ""
     assert settings.LLM_PROVIDER == "none"
     assert settings.EMBEDDING_PROVIDER == "none"
+    assert settings.STT_PROVIDER == "none"
+    assert settings.TTS_PROVIDER == "none"
 
 
 def test_explicit_dev_bootstrap_requires_operator_supplied_credentials(monkeypatch):

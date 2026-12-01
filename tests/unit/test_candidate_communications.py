@@ -26,7 +26,11 @@ from services.database import (
 )
 from services.email_provider import EmailDeliveryResult
 from services.recruitment_campaign_worker import RecruitmentCampaignWorker
-from tests.unit.tenant_test_utils import create_tenant, tenant_headers
+from tests.unit.tenant_test_utils import (
+    create_candidate_through_invitation,
+    create_tenant,
+    tenant_headers,
+)
 from tests.unit.test_recruitment_candidate_intake import (
     create_candidate_and_campaign,
     make_docx,
@@ -735,3 +739,128 @@ def test_provider_acceptance_is_preserved_if_campaign_approval_is_revoked_mid_ca
             "candidate_communication_provider_accepted_after_campaign_revocation"
             in audit_actions
         )
+
+
+def test_edit_reject_immutable_approval_history_and_candidate_response(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(settings, "EMAIL_PROVIDER", "offline_simulation")
+    tenant, _, candidate_headers, _, application_id = create_screened_application(
+        client, tmp_path, monkeypatch
+    )
+    draft = create_draft(
+        client,
+        tenant,
+        application_id,
+        draft_payload(
+            "communication-lifecycle-complete",
+            subject_template="Original ${campaign_reference}",
+            body_template="Hello ${candidate_name}, original body.",
+        ),
+    )
+    assert draft.status_code == 201
+    communication_id = draft.json()["id"]
+
+    edited = client.patch(
+        f"/api/v1/candidate-communications/{communication_id}",
+        json={
+            "subject_template": "Approved ${campaign_reference}",
+            "body_template": "Hello ${candidate_name}, immutable approved body.",
+        },
+        headers=tenant_headers(tenant.recruiter_headers, tenant.organization_id),
+    )
+    assert edited.status_code == 200
+    assert edited.json()["status"] == "draft"
+
+    submitted = client.post(
+        f"/api/v1/candidate-communications/{communication_id}/submit",
+        headers=tenant_headers(tenant.recruiter_headers, tenant.organization_id),
+    )
+    assert submitted.status_code == 200
+    rejected = client.post(
+        f"/api/v1/candidate-communications/{communication_id}/reject",
+        json={"reason": "Incorrect candidate-specific wording"},
+        headers=tenant_headers(tenant.org_admin_headers, tenant.organization_id),
+    )
+    assert rejected.status_code == 200
+    assert rejected.json()["status"] == "rejected"
+    assert rejected.json()["rejection_reason"] == "Incorrect candidate-specific wording"
+
+    edited_again = client.patch(
+        f"/api/v1/candidate-communications/{communication_id}",
+        json={
+            "subject_template": "Corrected ${campaign_reference}",
+            "body_template": "Hello ${candidate_name}, corrected body.",
+        },
+        headers=tenant_headers(tenant.recruiter_headers, tenant.organization_id),
+    )
+    assert edited_again.status_code == 200
+    assert client.post(
+        f"/api/v1/candidate-communications/{communication_id}/submit",
+        headers=tenant_headers(tenant.recruiter_headers, tenant.organization_id),
+    ).status_code == 200
+    approved = client.post(
+        f"/api/v1/candidate-communications/{communication_id}/approve",
+        headers=tenant_headers(tenant.org_admin_headers, tenant.organization_id),
+    )
+    assert approved.status_code == 200
+    assert approved.json()["approved_subject"].startswith("Corrected ")
+    assert approved.json()["approved_body"].endswith("corrected body.")
+
+    dispatched = client.post(
+        f"/api/v1/candidate-communications/{communication_id}/dispatch",
+        headers=tenant_headers(tenant.recruiter_headers, tenant.organization_id),
+    )
+    assert dispatched.status_code == 200
+    assert dispatched.json()["status"] == "simulated"
+    assert dispatched.json()["delivery_status"] == "simulated"
+
+    history = client.get(
+        f"/api/v1/recruitment-applications/{application_id}/communications",
+        headers=tenant_headers(tenant.recruiter_headers, tenant.organization_id),
+    )
+    assert history.status_code == 200
+    assert communication_id in {item["id"] for item in history.json()}
+
+    response = client.post(
+        f"/api/v1/candidate-communications/{communication_id}/respond",
+        json={"decision": "accepted", "note": "Candidate accepts"},
+        headers=tenant_headers(candidate_headers, tenant.organization_id),
+    )
+    assert response.status_code == 200
+    assert response.json()["candidate_response_status"] == "accepted"
+    replay = client.post(
+        f"/api/v1/candidate-communications/{communication_id}/respond",
+        json={"decision": "declined"},
+        headers=tenant_headers(candidate_headers, tenant.organization_id),
+    )
+    assert replay.status_code == 200
+    assert replay.json()["candidate_response_status"] == "accepted"
+
+
+def test_candidate_cannot_view_or_response_to_foreign_communication(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    tenant, _, _, _, application_id = create_screened_application(
+        client, tmp_path, monkeypatch
+    )
+    communication_id = approve_communication(
+        client,
+        tenant,
+        application_id,
+        "communication-cross-candidate",
+    )
+    CandidateCommunicationService.process_dispatched(communication_id)
+    _, outsider_headers, _, _ = create_candidate_through_invitation(client, tenant)
+
+    foreign_read = client.get(
+        f"/api/v1/candidate-communications/{communication_id}",
+        headers=tenant_headers(outsider_headers, tenant.organization_id),
+    )
+    foreign_response = client.post(
+        f"/api/v1/candidate-communications/{communication_id}/respond",
+        json={"decision": "accepted"},
+        headers=tenant_headers(outsider_headers, tenant.organization_id),
+    )
+    assert foreign_read.status_code == 404
+    assert foreign_response.status_code == 404

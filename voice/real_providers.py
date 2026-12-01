@@ -1,15 +1,17 @@
 """Real streaming STT and TTS provider implementations for Phase 10."""
 from __future__ import annotations
+
 import asyncio
 import io
 import logging
-import json
 import re
 import time
 import wave
-from typing import AsyncIterator
+from collections.abc import AsyncIterator
+
 import httpx
-from voice.contracts import STTEvent, AudioFormat, VoiceErrorCode
+
+from voice.contracts import AudioFormat, STTEvent, TranscriptSegment
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +81,47 @@ def _assemblyai_json_body(response: httpx.Response) -> dict:
     return body
 
 
+def _transcript_segments(result: dict) -> list[TranscriptSegment]:
+    raw_words = result.get("words")
+    if not isinstance(raw_words, list):
+        return []
+    segments = []
+    for word in raw_words:
+        if not isinstance(word, dict):
+            continue
+        text = word.get("text")
+        start_ms = word.get("start")
+        end_ms = word.get("end")
+        if (
+            not isinstance(text, str)
+            or not text.strip()
+            or len(text) > 256
+            or isinstance(start_ms, bool)
+            or not isinstance(start_ms, int)
+            or isinstance(end_ms, bool)
+            or not isinstance(end_ms, int)
+            or start_ms < 0
+            or end_ms < start_ms
+        ):
+            continue
+        confidence = word.get("confidence")
+        if (
+            isinstance(confidence, bool)
+            or not isinstance(confidence, int | float)
+            or not 0.0 <= confidence <= 1.0
+        ):
+            confidence = None
+        segments.append(
+            TranscriptSegment(
+                text=text,
+                start_ms=start_ms,
+                end_ms=end_ms,
+                confidence=confidence,
+            )
+        )
+    return segments
+
+
 class AssemblyAISTTProvider:
     """Utterance-buffered AssemblyAI STT over HTTP (pre-recorded/async API).
 
@@ -129,7 +172,7 @@ class AssemblyAISTTProvider:
         # AssemblyAI allows 60 polls/minute per transcript; never poll faster.
         self.poll_interval_seconds = max(1.0, float(poll_interval_seconds))
         self.transcript_deadline_seconds = float(transcript_deadline_seconds)
-        self.provider_name = "assemblylabs"
+        self.provider_name = "assemblyai"
         self.sessions: dict[str, dict] = {}
         # Injectable for tests so deadline handling runs without real waiting.
         self._clock = time.monotonic
@@ -231,8 +274,13 @@ class AssemblyAISTTProvider:
             # Never submit a missing transcript as the candidate's answer.
             raise STTProviderError("STT_ERROR", "AssemblyAI did not return a completed transcript")
         confidence = result.get("confidence")
-        if isinstance(confidence, bool) or not isinstance(confidence, int | float):
+        if (
+            isinstance(confidence, bool)
+            or not isinstance(confidence, int | float)
+            or not 0.0 <= confidence <= 1.0
+        ):
             confidence = None
+        segments = _transcript_segments(result)
 
         yield STTEvent(
             utterance_id=utterance_id,
@@ -240,6 +288,7 @@ class AssemblyAISTTProvider:
             is_final=True,
             confidence=confidence,
             timestamp=int(time.time() * 1000),
+            segments=segments,
         )
         session["final_text"] = transcript
 

@@ -30,13 +30,19 @@ from typing import Any
 from uuid import uuid4
 
 from utils import metrics
-from voice.contracts import AudioFormat, ClientVoiceEvent, VoiceErrorCode, VoiceServerEvent
+from voice.contracts import (
+    AudioFormat,
+    ClientVoiceEvent,
+    TranscriptSegment,
+    VoiceErrorCode,
+    VoiceServerEvent,
+)
 from voice.providers import (
-    FakeSTTProvider,
-    FakeTTSProvider,
     FakeVADProvider,
     STTProvider,
     TTSProvider,
+    UnavailableSTTProvider,
+    UnavailableTTSProvider,
     VADProvider,
 )
 
@@ -46,12 +52,16 @@ _STT_CODE_MAP = {
     "STT_AUTH_ERROR": VoiceErrorCode.STT_AUTH_ERROR,
     "STT_TIMEOUT": VoiceErrorCode.STT_TIMEOUT,
     "STT_RATE_LIMITED": VoiceErrorCode.STT_RATE_LIMITED,
+    "STT_UNAVAILABLE": VoiceErrorCode.STT_UNAVAILABLE,
 }
 _TTS_CODE_MAP = {
     "TTS_TIMEOUT": VoiceErrorCode.TTS_TIMEOUT,
     "TTS_RATE_LIMITED": VoiceErrorCode.TTS_RATE_LIMITED,
+    "TTS_UNAVAILABLE": VoiceErrorCode.TTS_UNAVAILABLE,
 }
+AUDIO_FORMAT_LABEL = "pcm_s16le/16000/1"
 _MAX_REMEMBERED_CANCELLED = 256
+_MAX_TRANSCRIPT_CHARS = 12_000
 
 
 def _provider_label(provider: Any) -> str:
@@ -59,6 +69,11 @@ def _provider_label(provider: Any) -> str:
     if name:
         return str(name)
     return "fake" if type(provider).__name__.startswith("Fake") else "other"
+
+
+def _provider_details(provider: Any) -> tuple[str, str | None]:
+    model = getattr(provider, "model", None)
+    return _provider_label(provider), str(model) if model else None
 
 
 def _record_voice(kind: str, provider: Any, operation: str, error: VoiceServerEvent | None = None) -> None:
@@ -140,17 +155,25 @@ class AnswerRunner:
             self._in_use -= 1
         self._slots.release()
 
-    def submit(self, fn: Callable[..., Any], *args: Any) -> concurrent.futures.Future:
+    def submit(
+        self, fn: Callable[..., Any], *args: Any, **kwargs: Any
+    ) -> concurrent.futures.Future:
         """Submit after a slot was acquired; the slot is freed when the work ends."""
         try:
-            future = self._get_executor().submit(fn, *args)
+            future = self._get_executor().submit(fn, *args, **kwargs)
         except BaseException:
             self._release()
             raise
         future.add_done_callback(self._release)
         return future
 
-    async def run(self, fn: Callable[..., Any], *args: Any, on_submit: Callable[[concurrent.futures.Future], None] | None = None) -> Any:
+    async def run(
+        self,
+        fn: Callable[..., Any],
+        *args: Any,
+        on_submit: Callable[[concurrent.futures.Future], None] | None = None,
+        **kwargs: Any,
+    ) -> Any:
         """Run ``fn(*args)`` in a worker thread and await its result.
 
         Cancellation of the awaiting coroutine propagates (CancelledError), but
@@ -159,7 +182,7 @@ class AnswerRunner:
         delivered to a closed loop).
         """
         await self._acquire()
-        future = self.submit(fn, *args)
+        future = self.submit(fn, *args, **kwargs)
         if on_submit is not None:
             on_submit(future)
         wrapped = asyncio.wrap_future(future)
@@ -210,13 +233,14 @@ class VoiceSessionService:
         self.organization_id = organization_id
         self.session_id = str(uuid4())
         self.vad = vad or FakeVADProvider()
-        self.stt = stt or FakeSTTProvider()
-        self.tts = tts or FakeTTSProvider()
+        self.stt = stt if stt is not None else UnavailableSTTProvider()
+        self.tts = tts if tts is not None else UnavailableTTSProvider()
         self.max_chunk_bytes = max_chunk_bytes
         self.max_buffer_bytes = max_buffer_bytes
         self.max_utterance_bytes = max_utterance_seconds * 32000
         self.audio_format = AudioFormat()
         self.buffers: dict[str, bytearray] = defaultdict(bytearray)
+        self.active_utterances: set[str] = set()
         self.committed: dict[str, dict] = {}
         self.answer_runner = answer_runner or get_default_answer_runner()
         self.cancelled_utterances: OrderedDict[str, None] = OrderedDict()
@@ -237,6 +261,9 @@ class VoiceSessionService:
 
     async def stream_events(self, interview_id: str, event: ClientVoiceEvent) -> AsyncIterator[VoiceServerEvent]:
         """Yield server events for one client event as soon as each is ready."""
+        if self.closed:
+            yield self.error(VoiceErrorCode.SESSION_ERROR, "Voice session is closed.")
+            return
         handler = {
             "session.start": self._session_start_events,
             "audio.start": self._audio_start_events,
@@ -264,7 +291,23 @@ class VoiceSessionService:
             return
         yield VoiceServerEvent(type="session.ready", session_id=self.session_id)
 
+    def _interview_available(self, interview_id: str, *, allow_completed: bool = False) -> bool:
+        state = self.interview_service.get_interview(
+            interview_id,
+            self.user_id,
+            self.role,
+            self.organization_id,
+        )
+        return (
+            state is not None
+            and not state.get("personal_data_erased")
+            and (allow_completed or state.get("status") != "completed")
+        )
+
     async def _audio_start_events(self, interview_id: str, event: ClientVoiceEvent) -> AsyncIterator[VoiceServerEvent]:
+        if not self._interview_available(interview_id):
+            yield self.error(VoiceErrorCode.INTERVIEW_FORBIDDEN, "Interview is not available.")
+            return
         async with _aclosing(self._audio_start(event)) as stream:
             async for item in stream:
                 yield item
@@ -298,6 +341,7 @@ class VoiceSessionService:
         id are rejected until a new ``audio.start`` reuses it.
         """
         self.buffers.pop(utterance_id, None)
+        self.active_utterances.discard(utterance_id)
         self.cancelled_utterances[utterance_id] = None
         self.cancelled_utterances.move_to_end(utterance_id)
         while len(self.cancelled_utterances) > _MAX_REMEMBERED_CANCELLED:
@@ -308,12 +352,26 @@ class VoiceSessionService:
 
     async def _audio_start(self, event: ClientVoiceEvent) -> AsyncIterator[VoiceServerEvent]:
         if not event.utterance_id:
+            metrics.inc("voice_audio_validation_failures_total", {"reason": "missing_audio"})
             yield self.error(VoiceErrorCode.INVALID_EVENT, "utterance_id is required.")
             return
+        if event.audio_format and event.audio_format != AUDIO_FORMAT_LABEL:
+            metrics.inc(
+                "voice_audio_validation_failures_total", {"reason": "unsupported_format"}
+            )
+            yield self.error(VoiceErrorCode.INVALID_AUDIO, "Unsupported audio format.")
+            return
         utterance_id = event.utterance_id
+        if self.active_utterances and utterance_id not in self.active_utterances:
+            yield self.error(
+                VoiceErrorCode.PROTOCOL_ERROR,
+                "Finish or cancel the active utterance before starting another.",
+            )
+            return
         # A (re)started utterance never inherits stale audio.
         self.cancelled_utterances.pop(utterance_id, None)
         self.buffers.pop(utterance_id, None)
+        self.active_utterances.discard(utterance_id)
         await self._release_stt(utterance_id)
         try:
             await self.stt.start_session(utterance_id, self.audio_format)
@@ -323,16 +381,31 @@ class VoiceSessionService:
             _record_voice("stt", self.stt, "start", error)
             yield error
             return
+        self.active_utterances.add(utterance_id)
         _record_voice("stt", self.stt, "start")
 
     def _validate_and_buffer(self, utterance_id: str, audio: bytes) -> VoiceServerEvent | None:
         if utterance_id in self.cancelled_utterances:
             return self.error(VoiceErrorCode.PROTOCOL_ERROR, "Utterance was cancelled.")
+        if utterance_id not in self.active_utterances:
+            return self.error(VoiceErrorCode.PROTOCOL_ERROR, "Start the audio utterance before sending audio.")
         if len(audio) > self.max_chunk_bytes:
+            metrics.inc(
+                "voice_audio_validation_failures_total", {"reason": "chunk_too_large"}
+            )
             return self.error(VoiceErrorCode.AUDIO_TOO_LARGE, "Audio chunk exceeds the size limit.")
+        if not audio or len(audio) % 2:
+            metrics.inc("voice_audio_validation_failures_total", {"reason": "invalid_pcm"})
+            return self.error(VoiceErrorCode.INVALID_AUDIO, "Audio must contain complete PCM16 samples.")
         if sum(len(item) for item in self.buffers.values()) + len(audio) > self.max_buffer_bytes:
+            metrics.inc(
+                "voice_audio_validation_failures_total", {"reason": "buffer_overflow"}
+            )
             return self.error(VoiceErrorCode.BUFFER_OVERFLOW, "Audio buffer is full.")
         if len(self.buffers.get(utterance_id, b"")) + len(audio) > self.max_utterance_bytes:
+            metrics.inc(
+                "voice_audio_validation_failures_total", {"reason": "utterance_too_long"}
+            )
             return self.error(VoiceErrorCode.AUDIO_TOO_LARGE, "Utterance exceeds the duration limit.")
         self.buffers[utterance_id].extend(audio)
         return None
@@ -344,23 +417,41 @@ class VoiceSessionService:
         async with _aclosing(self.stt.send_audio(utterance_id, audio)) as stream:
             async for transcript in stream:
                 if not transcript.is_final:
+                    if transcript.utterance_id != utterance_id:
+                        from voice.real_providers import STTProviderError
+
+                        raise STTProviderError(
+                            "STT_ERROR",
+                            "STT provider returned a transcript for a different utterance.",
+                        )
+                    provider, model = _provider_details(self.stt)
                     events.append(VoiceServerEvent(
                         type="transcript.partial",
                         session_id=self.session_id,
                         utterance_id=transcript.utterance_id,
                         text=transcript.text,
                         confidence=transcript.confidence,
+                        timestamp=transcript.timestamp,
+                        provider=provider,
+                        model=model,
                     ))
         return events
 
     async def _audio_chunk(self, event: ClientVoiceEvent) -> list[VoiceServerEvent]:
         if not event.utterance_id or not event.audio_base64:
+            metrics.inc("voice_audio_validation_failures_total", {"reason": "missing_audio"})
             return [self.error(VoiceErrorCode.INVALID_EVENT, "utterance_id and audio_base64 are required.")]
-        if event.audio_format and event.audio_format != "pcm_s16le/16000/1":
+        if event.audio_format and event.audio_format != AUDIO_FORMAT_LABEL:
+            metrics.inc(
+                "voice_audio_validation_failures_total", {"reason": "unsupported_format"}
+            )
             return [self.error(VoiceErrorCode.INVALID_AUDIO, "Unsupported audio format.")]
         try:
             audio = base64.b64decode(event.audio_base64, validate=True)
         except (ValueError, binascii.Error):
+            metrics.inc(
+                "voice_audio_validation_failures_total", {"reason": "invalid_base64"}
+            )
             return [self.error(VoiceErrorCode.INVALID_AUDIO, "Audio must be valid base64 PCM16.")]
         return await self._audio_chunk_binary(event.utterance_id, audio)
 
@@ -375,6 +466,7 @@ class VoiceSessionService:
             logger.warning("STT streaming failed (%s)", type(exc).__name__)
             error = self._stt_error(exc)
             _record_voice("stt", self.stt, "stream", error)
+            await self.cancel_utterance(utterance_id)
             return [error]
         return events
 
@@ -382,16 +474,65 @@ class VoiceSessionService:
         """Batch form of the audio.end flow (kept for direct callers/tests)."""
         return await self.handle(interview_id, event)
 
+    async def _audio_end_precondition_error(
+        self,
+        interview_id: str,
+        utterance_id: str,
+    ) -> VoiceServerEvent | None:
+        if self.answer_in_flight is not None or (
+            self.submit_future is not None and not self.submit_future.done()
+        ):
+            return self.error(
+                VoiceErrorCode.TURN_IN_PROGRESS,
+                "An answer is already being processed; retry after it completes.",
+                retryable=True,
+            )
+        if utterance_id not in self.committed and utterance_id not in self.active_utterances:
+            return self.error(
+                VoiceErrorCode.PROTOCOL_ERROR,
+                "Start the audio utterance before ending it.",
+            )
+        if utterance_id not in self.committed and not self.buffers.get(utterance_id):
+            await self.cancel_utterance(utterance_id)
+            return self.error(VoiceErrorCode.INVALID_AUDIO, "Audio utterance is empty.")
+        if not self._interview_available(
+            interview_id,
+            allow_completed=utterance_id in self.committed,
+        ):
+            return self.error(
+                VoiceErrorCode.INTERVIEW_FORBIDDEN,
+                "Interview is not available.",
+            )
+        return None
+
     async def _final_transcript(self, utterance_id: str):
         async with _aclosing(self.stt.end_utterance(utterance_id)) as stream:
             async for transcript in stream:
                 if transcript.is_final:
+                    if transcript.utterance_id != utterance_id:
+                        from voice.real_providers import STTProviderError
+
+                        raise STTProviderError(
+                            "STT_ERROR",
+                            "STT provider returned a transcript for a different utterance.",
+                        )
+                    if len(transcript.text) > _MAX_TRANSCRIPT_CHARS:
+                        from voice.real_providers import STTProviderError
+
+                        raise STTProviderError(
+                            "STT_ERROR",
+                            "Transcript exceeds the supported answer length.",
+                        )
                     return transcript if transcript.text.strip() else None
         return None
 
     async def _audio_end_events(self, interview_id: str, utterance_id: str) -> AsyncIterator[VoiceServerEvent]:
-        if self.answer_in_flight is not None or (self.submit_future is not None and not self.submit_future.done()):
-            yield self.error(VoiceErrorCode.TURN_IN_PROGRESS, "An answer is already being processed; retry after it completes.", retryable=True)
+        precondition_error = await self._audio_end_precondition_error(
+            interview_id,
+            utterance_id,
+        )
+        if precondition_error is not None:
+            yield precondition_error
             return
         self.answer_in_flight = utterance_id
         try:
@@ -416,15 +557,22 @@ class VoiceSessionService:
                     yield error
                     return
                 _record_voice("stt", self.stt, "finalize")
+                provider, model = _provider_details(self.stt)
                 yield VoiceServerEvent(
                     type="transcript.final",
                     session_id=self.session_id,
                     utterance_id=utterance_id,
                     text=final.text,
                     confidence=final.confidence,
+                    timestamp=final.timestamp,
+                    provider=provider,
+                    model=model,
+                    segments=final.segments,
                 )
                 try:
-                    result = await self._submit_answer(interview_id, final.text, utterance_id)
+                    result = await self._submit_answer(
+                        interview_id, final.text, utterance_id, final.segments
+                    )
                 except AnswerCapacityError:
                     yield self.error(VoiceErrorCode.BUSY, "The server is busy; please retry this answer.", retryable=True)
                     return
@@ -435,17 +583,25 @@ class VoiceSessionService:
                 self.committed[utterance_id] = result
             question = result.get("current_question")
             yield VoiceServerEvent(type="interview.question", session_id=self.session_id, utterance_id=utterance_id, question=question)
-            yield VoiceServerEvent(type="tts.started", session_id=self.session_id, utterance_id=utterance_id, question=question)
+            tts_provider, tts_model = _provider_details(self.tts)
+            yield VoiceServerEvent(type="tts.started", session_id=self.session_id, utterance_id=utterance_id, question=question, provider=tts_provider, model=tts_model)
             async with _aclosing(self._tts_events(utterance_id, question or "")) as stream:
                 async for item in stream:
                     yield item
         finally:
             self.answer_in_flight = None
             self.buffers.pop(utterance_id, None)
+            self.active_utterances.discard(utterance_id)
             # Provider audio for this utterance is never reused after audio.end.
             await self._release_stt(utterance_id)
 
-    async def _submit_answer(self, interview_id: str, text: str, utterance_id: str) -> dict:
+    async def _submit_answer(
+        self,
+        interview_id: str,
+        text: str,
+        utterance_id: str,
+        segments: list[TranscriptSegment] | None = None,
+    ) -> dict:
         def remember(future: concurrent.futures.Future) -> None:
             self.submit_future = future
 
@@ -459,6 +615,11 @@ class VoiceSessionService:
 
             future.add_done_callback(store)
 
+        kwargs = (
+            {"transcript_segments": [segment.model_dump() for segment in segments]}
+            if segments
+            else {}
+        )
         return await self.answer_runner.run(
             self.interview_service.submit_answer,
             interview_id,
@@ -468,6 +629,7 @@ class VoiceSessionService:
             self.role,
             self.organization_id,
             on_submit=remember,
+            **kwargs,
         )
 
     async def _tts_events(self, utterance_id: str, text: str) -> AsyncIterator[VoiceServerEvent]:
@@ -538,3 +700,4 @@ class VoiceSessionService:
                 await provider.close()
             except Exception as exc:
                 logger.warning("Voice provider close failed (%s)", type(exc).__name__)
+        self.active_utterances.clear()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from uuid import uuid4
 
 import pytest
@@ -34,6 +35,12 @@ _NEWLY_AUDITED = (
     ("candidate-availability-requests", "candidate_availability_request"),
     ("interview-schedules", "interview_schedule"),
 )
+_CANDIDATE_SELF_SERVICE_PATHS = (
+    "/api/v1/candidate/applications",
+    "/api/v1/candidate/recruitment-campaigns",
+    "/api/v1/candidate/availability-requests",
+    "/api/v1/candidate/interview-schedules",
+)
 
 
 @pytest.fixture
@@ -58,11 +65,29 @@ def _uses_tenant_context(route: APIRoute) -> bool:
     return False
 
 
+def _iter_application_routes(
+    routes, prefix: str = ""
+) -> Iterator[tuple[str, APIRoute]]:
+    for route in routes:
+        if isinstance(route, APIRoute):
+            yield f"{prefix}{route.path}", route
+            continue
+
+        included_router = getattr(route, "original_router", None)
+        if included_router is None:
+            continue
+        include_context = getattr(route, "include_context", None)
+        child_prefix = getattr(include_context, "prefix", "")
+        yield from _iter_application_routes(
+            included_router.routes, f"{prefix}{child_prefix}"
+        )
+
+
 def test_every_tenant_scoped_http_route_is_support_audited():
     tenant_paths = {
-        route.path
-        for route in app.routes
-        if isinstance(route, APIRoute) and _uses_tenant_context(route)
+        path
+        for path, route in _iter_application_routes(app.routes)
+        if _uses_tenant_context(route)
     }
     assert tenant_paths, "expected tenant-scoped routes to be registered"
     unaudited = sorted(
@@ -94,6 +119,10 @@ def test_every_tenant_scoped_http_route_is_support_audited():
         ),
         ("/api/v1/interview/i-1/report", ("interview", "i-1")),
         ("/api/v1/candidate-invitations/inv-1", ("candidate_invitation", "inv-1")),
+        (
+            "/api/v1/candidate/applications",
+            ("candidate", "collection"),
+        ),
     ],
 )
 def test_resource_mapping(path: str, expected: tuple[str, str]):
@@ -157,6 +186,29 @@ def test_platform_support_access_fails_closed_when_audit_unavailable(
     assert response.json() == {
         "detail": "Required access audit is temporarily unavailable"
     }
+
+
+@pytest.mark.parametrize("path", _CANDIDATE_SELF_SERVICE_PATHS)
+def test_candidate_self_service_support_attempts_are_audited(
+    client: TestClient, path: str
+):
+    tenant = create_tenant(client)
+    reason = "Synthetic candidate self-service access attempt"
+    response = client.get(path, headers=_support_headers(tenant, reason))
+    assert response.status_code == 403, response.text
+
+    with SessionLocal() as session:
+        audit = session.execute(
+            select(AccessAuditRecord).where(
+                AccessAuditRecord.actor_user_id == tenant.platform_admin["id"],
+                AccessAuditRecord.organization_id == tenant.organization_id,
+                AccessAuditRecord.resource_type == "candidate",
+                AccessAuditRecord.resource_id == "collection",
+                AccessAuditRecord.support_reason == reason,
+            )
+        ).scalar_one()
+    assert audit.action == "support_access_attempt"
+    assert audit.outcome == "attempted"
 
 
 @pytest.mark.parametrize(("collection", "resource_type"), _NEWLY_AUDITED)

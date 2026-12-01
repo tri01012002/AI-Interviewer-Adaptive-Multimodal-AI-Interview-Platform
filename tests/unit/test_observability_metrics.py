@@ -8,11 +8,13 @@ in-memory backend, voice uses fake providers.
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import re
 import time
 import uuid
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -98,7 +100,11 @@ def _llm_client(status_code: int = 200, usage: dict | None = None) -> httpx.Clie
         body = {"choices": [{"message": {"content": '{"value": "ok"}'}}]}
         if usage is not None:
             body["usage"] = usage
-        return httpx.Response(200, json=body)
+        return httpx.Response(
+            200,
+            json=body,
+            headers={"x-request-id": "provider-request-123"},
+        )
 
     return httpx.Client(transport=httpx.MockTransport(handler))
 
@@ -161,6 +167,25 @@ def test_rate_limit_decisions_are_counted_including_429(client, monkeypatch):
     assert value("http_requests_total", method="POST", route="/api/v1/auth/login", status_class="4xx") == 1
     text = exposition()
     assert email not in text and "ip:" not in text
+
+
+def test_voice_answer_rate_limit_uses_a_bounded_metric_scope(monkeypatch):
+    from fastapi import HTTPException
+
+    from apps.api.middleware.rate_limit import enforce_rate_limit
+
+    endpoint_rate_limiter.set_backend(InMemoryFixedWindowCounter(clock=lambda: FROZEN_NOW))
+    try:
+        enforce_rate_limit("voice_answer", "user:synthetic", 1)
+        with pytest.raises(HTTPException) as limited:
+            enforce_rate_limit("voice_answer", "user:synthetic", 1)
+        assert limited.value.status_code == 429
+    finally:
+        endpoint_rate_limiter.set_backend(None)
+
+    assert value("rate_limit_decisions_total", scope="voice_answer", outcome="allowed") == 1
+    assert value("rate_limit_decisions_total", scope="voice_answer", outcome="limited") == 1
+    assert "user:synthetic" not in exposition()
 
 
 def test_rate_limit_backend_error_is_counted_when_failing_open(monkeypatch):
@@ -228,6 +253,14 @@ def test_llm_missing_usage_and_failures_are_categorized():
     ) == 1
 
 
+def test_provider_request_id_is_in_completion_logs(caplog):
+    caplog.set_level(logging.INFO)
+    _provider(_llm_client()).generate("system", "user")
+
+    completed = next(record for record in caplog.records if record.getMessage() == "llm request completed")
+    assert completed.provider_request_id == "provider-request-123"
+
+
 # ---------------------------------------------------------------------- RAG
 
 
@@ -249,6 +282,190 @@ def test_rag_retrieval_records_hit_miss_and_error():
     assert value("rag_retrieved_chunks_count") == 2
     assert value("rag_retrieval_duration_seconds_count", outcome="hit") == 1
     assert "Redis cache" not in exposition()
+
+
+def test_rag_ingestion_records_success_duplicate_and_failure(monkeypatch):
+    from rag.ingestion.service import RAGDocumentIngestionService
+
+    service = RAGDocumentIngestionService()
+    monkeypatch.setattr(service, "_ingest", lambda **_kwargs: {"duplicate": False})
+    service.ingest(
+        campaign_id="campaign",
+        context=None,
+        filename="guide.txt",
+        content=b"synthetic",
+    )
+    monkeypatch.setattr(service, "_ingest", lambda **_kwargs: {"duplicate": True})
+    service.ingest(
+        campaign_id="campaign",
+        context=None,
+        filename="guide.txt",
+        content=b"synthetic",
+    )
+
+    def fail(**_kwargs):
+        raise RuntimeError("synthetic ingestion failure")
+
+    monkeypatch.setattr(service, "_ingest", fail)
+    with pytest.raises(RuntimeError, match="synthetic ingestion failure"):
+        service.ingest(
+            campaign_id="campaign",
+            context=None,
+            filename="guide.txt",
+            content=b"synthetic",
+        )
+
+    assert value("rag_ingestions_total", outcome="success") == 1
+    assert value("rag_ingestions_total", outcome="duplicate") == 1
+    assert value("rag_ingestions_total", outcome="error") == 1
+    assert value("rag_ingestion_duration_seconds_count", outcome="error") == 1
+
+
+def test_database_queries_record_latency_outcomes_and_pool_usage():
+    from sqlalchemy import text
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from services.database import engine
+
+    with engine.connect() as connection:
+        connection.execute(text("SELECT 1"))
+    with engine.connect() as connection:
+        with pytest.raises(SQLAlchemyError):
+            connection.execute(text("SELEC 1"))
+
+    assert value("database_queries_total", operation="select", outcome="success") == 1
+    assert value("database_queries_total", operation="other", outcome="error") == 1
+    assert value(
+        "database_query_duration_seconds_count",
+        operation="other",
+        outcome="error",
+    ) == 1
+    assert value("database_failures_total", category="query") == 1
+    assert value("database_pool_checked_out") == 0
+
+
+def test_database_pool_timeout_is_counted(tmp_path):
+    from sqlalchemy import create_engine
+    from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
+
+    from services.database import MetricsQueuePool
+
+    pool_engine = create_engine(
+        f"sqlite:///{tmp_path / 'pool.db'}",
+        poolclass=MetricsQueuePool,
+        pool_size=1,
+        max_overflow=0,
+        pool_timeout=0.01,
+    )
+    connection = pool_engine.connect()
+    try:
+        with pytest.raises(SQLAlchemyTimeoutError):
+            pool_engine.connect()
+    finally:
+        connection.close()
+        pool_engine.dispose()
+
+    assert value("database_failures_total", category="pool_exhaustion") == 1
+
+
+def test_redis_client_records_operations_and_failures():
+    from infrastructure.redis_store import RedisClient
+
+    class RedisProbe:
+        def ping(self):
+            return True
+
+        def get(self, _key):
+            raise ConnectionError("synthetic Redis outage")
+
+    client = RedisClient()
+    client._client = RedisProbe()
+    assert client.ping()
+    with pytest.raises(ConnectionError):
+        client.get("synthetic-key")
+
+    assert value("redis_operations_total", operation="ping", outcome="success") == 1
+    assert value("redis_operations_total", operation="get", outcome="error") == 1
+    assert value("redis_failures_total", operation="get") == 1
+    assert "synthetic-key" not in exposition()
+
+
+def test_voice_audio_validation_and_websocket_disconnect_are_counted():
+    from apps.api.websocket.interview import _VoiceConnection
+
+    session = VoiceSessionService(
+        MagicMock(),
+        user_id="synthetic-user",
+        role="candidate",
+        stt=WorkingSTT(),
+    )
+    events = asyncio.run(
+        session.handle(
+            "synthetic-interview",
+            ClientVoiceEvent(
+                type="audio.chunk",
+                utterance_id="synthetic-utterance",
+                audio_base64="not-base64",
+            ),
+        )
+    )
+    assert events[0].code == VoiceErrorCode.INVALID_AUDIO
+    asyncio.run(session.close())
+
+    async def disconnect_session():
+        websocket = SimpleNamespace(
+            receive=AsyncMock(return_value={"type": "websocket.disconnect"}),
+            send_text=AsyncMock(),
+        )
+        voice_session = SimpleNamespace(
+            session_id="synthetic-session",
+            close=AsyncMock(),
+        )
+        await _VoiceConnection(websocket, "synthetic-interview", voice_session).run()
+
+    asyncio.run(disconnect_session())
+
+    assert value("voice_audio_validation_failures_total", reason="invalid_base64") == 1
+    assert value("voice_websocket_connections_total") == 1
+    assert value(
+        "voice_websocket_disconnections_total", outcome="client_disconnect"
+    ) == 1
+
+
+def test_interview_lifecycle_failure_is_counted_by_safe_category(monkeypatch):
+    from fastapi import HTTPException
+
+    from apps.api.v1.routes import interview as interview_routes
+    from services.interview_service import InterviewEvaluationError
+    from services.tenant_authorization import TenantContext
+
+    def fail(*_args):
+        raise InterviewEvaluationError("synthetic provider failure")
+
+    monkeypatch.setattr(interview_routes.service, "submit_answer", fail)
+
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(
+            interview_routes.submit_answer(
+                "synthetic-interview",
+                interview_routes.InterviewAnswerRequest(
+                    turn_id="synthetic-turn",
+                    answer="Synthetic answer",
+                ),
+                TenantContext(
+                    actor_user_id="synthetic-user",
+                    organization_id="synthetic-organization",
+                    role="candidate",
+                ),
+            )
+        )
+
+    assert error.value.status_code == 503
+    assert value(
+        "interview_lifecycle_failures_total",
+        operation="answer",
+        category="evaluation",
+    ) == 1
 
 
 # ------------------------------------------------------------------- worker
@@ -307,6 +524,10 @@ class FailingSTT:
     async def start_session(self, utterance_id, audio_format):
         return None
 
+    async def send_audio(self, utterance_id, audio):
+        if False:
+            yield STTEvent(utterance_id=utterance_id, text="", is_final=False)
+
     async def end_utterance(self, utterance_id):
         raise STTProviderError("STT_TIMEOUT", "synthetic timeout")
         yield  # pragma: no cover
@@ -333,16 +554,46 @@ class FailingTTS:
 
 def test_stt_and_tts_failures_are_counted_by_provider_and_code():
     interview_service = MagicMock()
+    interview_service.get_interview.return_value = {
+        "status": "active",
+        "personal_data_erased": False,
+    }
     interview_service.submit_answer.return_value = {"current_question": "What next?"}
 
     async def scenario():
         failing = VoiceSessionService(interview_service, user_id="u", role="candidate", stt=FailingSTT())
-        events = await failing.handle("int-1", ClientVoiceEvent(type="audio.end", utterance_id="utt-1"))
+        await failing.handle(
+            "int-1", ClientVoiceEvent(type="audio.start", utterance_id="utt-1")
+        )
+        await failing.handle(
+            "int-1",
+            ClientVoiceEvent(
+                type="audio.chunk",
+                utterance_id="utt-1",
+                audio_base64=base64.b64encode(b"\x00\x00").decode("ascii"),
+            ),
+        )
+        events = await failing.handle(
+            "int-1", ClientVoiceEvent(type="audio.end", utterance_id="utt-1")
+        )
         assert any(e.code == VoiceErrorCode.STT_TIMEOUT for e in events)
         tts_failing = VoiceSessionService(
             interview_service, user_id="u", role="candidate", stt=WorkingSTT(), tts=FailingTTS()
         )
-        events = await tts_failing.handle("int-1", ClientVoiceEvent(type="audio.end", utterance_id="utt-2"))
+        await tts_failing.handle(
+            "int-1", ClientVoiceEvent(type="audio.start", utterance_id="utt-2")
+        )
+        await tts_failing.handle(
+            "int-1",
+            ClientVoiceEvent(
+                type="audio.chunk",
+                utterance_id="utt-2",
+                audio_base64=base64.b64encode(b"\x00\x00").decode("ascii"),
+            ),
+        )
+        events = await tts_failing.handle(
+            "int-1", ClientVoiceEvent(type="audio.end", utterance_id="utt-2")
+        )
         assert any(e.code == VoiceErrorCode.TTS_RATE_LIMITED for e in events)
         assert any(e.type == "interview.question" for e in events)
 

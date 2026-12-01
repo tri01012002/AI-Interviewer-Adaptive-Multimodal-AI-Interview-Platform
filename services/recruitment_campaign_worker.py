@@ -15,15 +15,20 @@ import logging
 import signal
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from datetime import UTC, datetime, timedelta
-from typing import Any, Sequence
+from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from config import settings
+from config.production import (
+    ProductionConfigurationError,
+    validate_production_configuration,
+)
+from infrastructure.redis_store import RedisClient
 from integrations.llm_providers.provider import LLMProvider
 from services.candidate_application_service import (
     ApplicationResponse,
@@ -35,18 +40,24 @@ from services.candidate_communication_service import (
     CommunicationResponse,
 )
 from services.database import (
+    CAMPAIGN_LIFECYCLE_WORKFLOW,
     CAMPAIGN_WORKER_CONTROL_ID,
     CandidateCommunicationRecord,
     RecruitmentApplicationRecord,
     RecruitmentCampaignExecutionRecord,
     RecruitmentCampaignWorkerControlRecord,
     SessionLocal,
+    engine,
 )
 from services.interview_scheduling_service import InterviewSchedulingService
 from services.recruitment_campaign_orchestrator import (
     CampaignAdvancementResponse,
     CampaignExecutionResponse,
     RecruitmentCampaignOrchestrator,
+)
+from services.recruitment_workflow_engine import (
+    READINESS_WORKFLOW,
+    RecruitmentWorkflowResponse,
 )
 from utils import metrics
 from utils.logger import bind_log_context
@@ -56,9 +67,49 @@ CONTROL_ID = CAMPAIGN_WORKER_CONTROL_ID
 
 _LOG_CONTEXT_FIELD_BY_KIND = {
     "campaign_execution": "execution_id",
+    "campaign_workflow": "workflow_id",
     "candidate_application": "application_id",
     "candidate_communication": "communication_id",
 }
+
+
+class WorkerStartupError(RuntimeError):
+    """A required production dependency is unavailable to the worker."""
+
+
+def validate_worker_startup() -> None:
+    validate_production_configuration(settings)
+    if settings.ENVIRONMENT != "production":
+        return
+
+    try:
+        with engine.connect() as connection:
+            connection.execute(text("SELECT 1"))
+    except SQLAlchemyError as exc:
+        raise WorkerStartupError(
+            "Production campaign worker requires a reachable PostgreSQL database"
+        ) from exc
+
+    redis_client = None
+    try:
+        redis_client = RedisClient(
+            settings.REDIS_URL,
+            namespace="worker-startup-check",
+            socket_timeout=settings.REDIS_TIMEOUT_SECONDS,
+        )
+        if not redis_client.ping():
+            raise WorkerStartupError(
+                "Production campaign worker requires a reachable Redis service"
+            )
+    except WorkerStartupError:
+        raise
+    except Exception as exc:
+        raise WorkerStartupError(
+            "Production campaign worker requires a reachable Redis service"
+        ) from exc
+    finally:
+        if redis_client is not None:
+            redis_client.close()
 
 
 def run_work_item(kind: str, work_id: str, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
@@ -109,7 +160,25 @@ def worker_status() -> dict[str, object]:
                 select(
                     RecruitmentCampaignExecutionRecord.status,
                     func.count(RecruitmentCampaignExecutionRecord.id),
-                ).group_by(RecruitmentCampaignExecutionRecord.status)
+                )
+                .where(
+                    RecruitmentCampaignExecutionRecord.workflow_type
+                    == CAMPAIGN_LIFECYCLE_WORKFLOW
+                )
+                .group_by(RecruitmentCampaignExecutionRecord.status)
+            ).all()
+        )
+        workflow_counts = dict(
+            session.execute(
+                select(
+                    RecruitmentCampaignExecutionRecord.status,
+                    func.count(RecruitmentCampaignExecutionRecord.id),
+                )
+                .where(
+                    RecruitmentCampaignExecutionRecord.workflow_type
+                    == READINESS_WORKFLOW
+                )
+                .group_by(RecruitmentCampaignExecutionRecord.status)
             ).all()
         )
         application_counts = dict(
@@ -137,6 +206,7 @@ def worker_status() -> dict[str, object]:
             ),
             "last_error": None if control is None else control.last_error,
             "execution_counts": counts,
+            "workflow_counts": workflow_counts,
             "application_counts": application_counts,
             "communication_counts": dict(
                 session.execute(
@@ -148,12 +218,16 @@ def worker_status() -> dict[str, object]:
             ),
             "retryable_due": session.execute(
                 select(func.count(RecruitmentCampaignExecutionRecord.id)).where(
+                    RecruitmentCampaignExecutionRecord.workflow_type
+                    == CAMPAIGN_LIFECYCLE_WORKFLOW,
                     RecruitmentCampaignExecutionRecord.status == "retryable_failure",
                     RecruitmentCampaignExecutionRecord.available_at <= now,
                 )
             ).scalar_one(),
             "expired_leases": session.execute(
                 select(func.count(RecruitmentCampaignExecutionRecord.id)).where(
+                    RecruitmentCampaignExecutionRecord.workflow_type
+                    == CAMPAIGN_LIFECYCLE_WORKFLOW,
                     RecruitmentCampaignExecutionRecord.status == "running",
                     RecruitmentCampaignExecutionRecord.lease_expires_at <= now,
                 )
@@ -215,6 +289,7 @@ class RecruitmentCampaignWorker:
         self,
     ) -> list[
         CampaignExecutionResponse
+        | RecruitmentWorkflowResponse
         | ApplicationResponse
         | CommunicationResponse
         | CampaignAdvancementResponse
@@ -226,6 +301,7 @@ class RecruitmentCampaignWorker:
                 return []
         results: list[
             CampaignExecutionResponse
+            | RecruitmentWorkflowResponse
             | ApplicationResponse
             | CommunicationResponse
             | CampaignAdvancementResponse
@@ -233,6 +309,11 @@ class RecruitmentCampaignWorker:
             RecruitmentCampaignOrchestrator.dispatch_once(
                 limit=1,
                 provider=self.provider,
+            )
+        )
+        results.extend(
+            RecruitmentCampaignOrchestrator.dispatch_registered_workflows_once(
+                limit=1
             )
         )
         application_ids = CandidateApplicationService.discover_eligible(1)
@@ -258,6 +339,7 @@ class RecruitmentCampaignWorker:
         )
         CandidateAvailabilityService.expire_due(limit=100)
         InterviewSchedulingService.expire_due(limit=100)
+        InterviewSchedulingService.process_notification_outbox_once(limit=100)
         return results
 
     def run(self) -> None:
@@ -280,6 +362,9 @@ class RecruitmentCampaignWorker:
                     if not paused:
                         CandidateAvailabilityService.expire_due(limit=100)
                         InterviewSchedulingService.expire_due(limit=100)
+                        InterviewSchedulingService.process_notification_outbox_once(
+                            limit=100
+                        )
                         capacity = self.concurrency - len(active)
                         if capacity:
                             execution_ids = RecruitmentCampaignOrchestrator.discover_eligible(
@@ -297,6 +382,21 @@ class RecruitmentCampaignWorker:
                                 logger.info(
                                     "Recruitment campaign execution dispatched",
                                     extra={"execution_id": execution_id},
+                                )
+                            capacity = self.concurrency - len(active)
+                            for workflow_id in RecruitmentCampaignOrchestrator.discover_registered_workflows(
+                                capacity
+                            ):
+                                future = executor.submit(
+                                    run_work_item,
+                                    "campaign_workflow",
+                                    workflow_id,
+                                    RecruitmentCampaignOrchestrator.run_registered_workflow_dispatched,
+                                )
+                                active[future] = ("campaign_workflow", workflow_id)
+                                logger.info(
+                                    "Recruitment campaign workflow dispatched",
+                                    extra={"workflow_id": workflow_id},
                                 )
                             capacity = self.concurrency - len(active)
                             for application_id in CandidateApplicationService.discover_eligible(
@@ -453,12 +553,16 @@ def _run_command() -> None:
         logger.info("Recruitment worker received shutdown signal", extra={"signal": signum})
         stop_event.set()
 
-    signal.signal(signal.SIGINT, request_stop)
-    if hasattr(signal, "SIGTERM"):
-        signal.signal(signal.SIGTERM, request_stop)
-    if hasattr(signal, "SIGBREAK"):
-        signal.signal(signal.SIGBREAK, request_stop)
-    RecruitmentCampaignWorker(stop_event=stop_event).run()
+    try:
+        signal.signal(signal.SIGINT, request_stop)
+        if hasattr(signal, "SIGTERM"):
+            signal.signal(signal.SIGTERM, request_stop)
+        if hasattr(signal, "SIGBREAK"):
+            signal.signal(signal.SIGBREAK, request_stop)
+        validate_worker_startup()
+        RecruitmentCampaignWorker(stop_event=stop_event).run()
+    finally:
+        engine.dispose()
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -480,6 +584,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             state = worker_status()
             print(json.dumps(state, default=str, sort_keys=True))
             return 0 if state["ready"] else 1
+    except (ProductionConfigurationError, WorkerStartupError) as exc:
+        logger.error(
+            "Recruitment campaign worker startup validation failed",
+            extra={"reason": str(exc)},
+        )
+        return 1
     except SQLAlchemyError as exc:
         logger.error(
             "Recruitment campaign worker command could not access the database",

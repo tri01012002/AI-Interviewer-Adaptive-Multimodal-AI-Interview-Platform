@@ -19,6 +19,7 @@ from sqlalchemy.exc import IntegrityError
 
 from config import settings
 from services.database import (
+    CAMPAIGN_LIFECYCLE_WORKFLOW,
     CAMPAIGN_WORKER_CONTROL_ID,
     AccessAuditRecord,
     CandidateCommunicationEventRecord,
@@ -34,6 +35,7 @@ from services.email_provider import (
     EmailDeliveryRequest,
     EmailDeliveryResult,
     EmailProvider,
+    EmailProviderConfigurationError,
     create_email_provider,
 )
 from services.lease_renewal import LeaseRenewal
@@ -94,6 +96,26 @@ BUILTIN_TEMPLATES: dict[str, tuple[str, str]] = {
         "your application for ${campaign_reference}. Please contact the team "
         "if you have questions.\n",
     ),
+    "interview_confirmation": (
+        "Interview confirmed - ${campaign_reference}",
+        "Hello ${candidate_name},\n\nYour interview for ${campaign_reference} is confirmed. "
+        "Please use the scheduling details shared with you.\n",
+    ),
+    "interview_reschedule": (
+        "Interview rescheduled - ${campaign_reference}",
+        "Hello ${candidate_name},\n\nYour interview for ${campaign_reference} has been rescheduled. "
+        "Please review the updated scheduling details.\n",
+    ),
+    "interview_cancellation": (
+        "Interview cancelled - ${campaign_reference}",
+        "Hello ${candidate_name},\n\nYour interview for ${campaign_reference} has been cancelled. "
+        "Please contact the recruitment team if you have questions.\n",
+    ),
+    "interview_completion": (
+        "Interview completed - ${campaign_reference}",
+        "Hello ${candidate_name},\n\nYour interview for ${campaign_reference} is complete. "
+        "The recruitment team will share the next steps.\n",
+    ),
 }
 
 
@@ -105,6 +127,10 @@ class CommunicationDraftRequest(BaseModel):
         "additional_information_request",
         "status_update",
         "rejection_notification",
+        "interview_confirmation",
+        "interview_reschedule",
+        "interview_cancellation",
+        "interview_completion",
     ]
     idempotency_key: str = Field(min_length=8, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")
     subject_template: str | None = Field(default=None, min_length=1, max_length=1024)
@@ -153,6 +179,12 @@ class CommunicationResponse(BaseModel):
     created_at: datetime
     updated_at: datetime
     sent_at: datetime | None
+    rejection_reason: str | None = None
+    approved_subject: str | None = None
+    approved_body: str | None = None
+    candidate_response_status: str | None = None
+    candidate_response_note: str | None = None
+    candidate_response_at: datetime | None = None
     events: list[CommunicationEventResponse]
 
 
@@ -163,6 +195,26 @@ class CommunicationReconciliationRequest(BaseModel):
     provider_message_id: str | None = Field(
         default=None, min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$"
     )
+
+
+class CommunicationEditRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    subject_template: str = Field(min_length=1, max_length=1024)
+    body_template: str = Field(min_length=1, max_length=20_000)
+
+
+class CommunicationRejectionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(min_length=1, max_length=1000)
+
+
+class CommunicationResponseRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    decision: Literal["acknowledged", "accepted", "declined", "reschedule_requested"]
+    note: str | None = Field(default=None, max_length=1000)
 
 
 @dataclass(frozen=True)
@@ -382,6 +434,73 @@ class CandidateCommunicationService:
         )
 
     @classmethod
+    def edit_draft(
+        cls,
+        communication_id: str,
+        context: TenantContext,
+        payload: CommunicationEditRequest,
+    ) -> CommunicationResponse:
+        cls._require_mutation_role(context)
+        now = datetime.now(UTC)
+        with SessionLocal.begin() as session:
+            communication, campaign = cls._load_communication(session, communication_id, context)
+            RecruitmentCampaignService._assert_authorized(campaign, context)
+            cls._expect_status(communication, {"draft", "awaiting_approval", "rejected"})
+            if campaign.approval_state != "approved":
+                raise HTTPException(status_code=409, detail="Campaign approval is no longer active")
+            candidate = session.execute(
+                select(CandidateRecord).where(
+                    CandidateRecord.organization_id == context.organization_id,
+                    CandidateRecord.id == select(RecruitmentApplicationRecord.candidate_id)
+                    .where(
+                        RecruitmentApplicationRecord.organization_id
+                        == context.organization_id,
+                        RecruitmentApplicationRecord.id
+                        == communication.application_id,
+                    )
+                    .scalar_subquery(),
+                )
+            ).scalar_one_or_none()
+            if candidate is None:
+                raise HTTPException(status_code=404, detail="Communication not found")
+            values = {
+                "candidate_name": cls._safe_single_line(candidate.name, 200),
+                "campaign_reference": f"campaign-{campaign.id[:8]}",
+            }
+            subject = cls._render(payload.subject_template, values, subject=True)
+            body = cls._render(payload.body_template, values, subject=False)
+            communication.subject = subject
+            communication.body = body
+            communication.template_snapshot_json = json.dumps(
+                {
+                    "subject_template": payload.subject_template,
+                    "body_template": payload.body_template,
+                    "variables": sorted(ALLOWED_PLACEHOLDERS),
+                },
+                sort_keys=True,
+            )
+            communication.template_version = "custom-v1"
+            communication.status = "draft"
+            communication.approved_by_user_id = None
+            communication.approved_at = None
+            communication.approved_subject = None
+            communication.approved_body = None
+            communication.approved_snapshot_json = None
+            communication.rejection_reason = None
+            communication.updated_at = now
+            cls._record_transition(
+                session,
+                communication,
+                context,
+                "communication_draft_edited",
+                "allowed",
+                "awaiting_approval",
+                "draft",
+            )
+            cls._audit(session, communication, context, "candidate_communication_draft_edited")
+            return cls._serialize(session, communication)
+
+    @classmethod
     def approve(
         cls, communication_id: str, context: TenantContext
     ) -> CommunicationResponse:
@@ -414,6 +533,8 @@ class CandidateCommunicationService:
                             == RecruitmentCampaignRecord.id,
                             RecruitmentCampaignExecutionRecord.organization_id
                             == RecruitmentCampaignRecord.organization_id,
+                            RecruitmentCampaignExecutionRecord.workflow_type
+                            == CAMPAIGN_LIFECYCLE_WORKFLOW,
                             RecruitmentCampaignExecutionRecord.status == "completed",
                         ),
                     ),
@@ -422,6 +543,10 @@ class CandidateCommunicationService:
                     status="approved",
                     approved_by_user_id=context.actor_user_id,
                     approved_at=now,
+                    approved_subject=communication.subject,
+                    approved_body=communication.body,
+                    approved_snapshot_json=communication.template_snapshot_json,
+                    rejection_reason=None,
                     updated_at=now,
                 )
             )
@@ -451,6 +576,57 @@ class CandidateCommunicationService:
             event_type="cancelled",
             delivery_not_unknown=True,
         )
+
+    @classmethod
+    def reject(
+        cls,
+        communication_id: str,
+        context: TenantContext,
+        payload: CommunicationRejectionRequest,
+    ) -> CommunicationResponse:
+        if context.role not in {"org_admin", "platform_admin"}:
+            raise HTTPException(status_code=403, detail="Only organization administrators can reject communications")
+        now = datetime.now(UTC)
+        reason = " ".join(payload.reason.split())
+        if not reason:
+            raise HTTPException(status_code=422, detail="Rejection reason is required")
+        with SessionLocal.begin() as session:
+            communication, campaign = cls._load_communication(session, communication_id, context)
+            RecruitmentCampaignService._assert_authorized(campaign, context)
+            cls._expect_status(communication, "awaiting_approval")
+            changed = session.execute(
+                update(CandidateCommunicationRecord)
+                .where(
+                    CandidateCommunicationRecord.id == communication_id,
+                    CandidateCommunicationRecord.organization_id == context.organization_id,
+                    CandidateCommunicationRecord.status == "awaiting_approval",
+                )
+                .values(
+                    status="rejected",
+                    rejection_reason=reason,
+                    approved_by_user_id=None,
+                    approved_at=None,
+                    approved_subject=None,
+                    approved_body=None,
+                    approved_snapshot_json=None,
+                    updated_at=now,
+                )
+            )
+            if changed.rowcount != 1:
+                raise HTTPException(status_code=409, detail="Communication rejection state changed")
+            session.refresh(communication)
+            cls._record_transition(
+                session,
+                communication,
+                context,
+                "communication_rejected",
+                "rejected",
+                "awaiting_approval",
+                "rejected",
+                details={"rejection_reason_recorded": True},
+            )
+            cls._audit(session, communication, context, "candidate_communication_rejected")
+            return cls._serialize(session, communication)
 
     @classmethod
     def retry(
@@ -498,6 +674,8 @@ class CandidateCommunicationService:
                         == CandidateCommunicationRecord.campaign_id,
                         RecruitmentCampaignExecutionRecord.organization_id
                         == CandidateCommunicationRecord.organization_id,
+                        RecruitmentCampaignExecutionRecord.workflow_type
+                        == CAMPAIGN_LIFECYCLE_WORKFLOW,
                         RecruitmentCampaignExecutionRecord.status == "completed",
                     ),
                 )
@@ -644,6 +822,128 @@ class CandidateCommunicationService:
             return cls._serialize(session, communication)
 
     @classmethod
+    def list_for_application(
+        cls,
+        application_id: str,
+        context: TenantContext,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[CommunicationResponse]:
+        if limit < 1 or limit > 200 or offset < 0:
+            raise HTTPException(status_code=422, detail="Invalid communication pagination")
+        with SessionLocal() as session:
+            application, campaign, _candidate = cls._load_target(
+                session, application_id, context
+            )
+            if context.role == "candidate":
+                candidate = session.execute(
+                    select(CandidateRecord.id).where(
+                        CandidateRecord.id == application.candidate_id,
+                        CandidateRecord.organization_id == context.organization_id,
+                        CandidateRecord.user_id == context.actor_user_id,
+                    )
+                ).scalar_one_or_none()
+                if candidate is None:
+                    raise HTTPException(status_code=404, detail="Communication not found")
+            else:
+                RecruitmentCampaignService._assert_authorized(campaign, context)
+            communications = session.execute(
+                select(CandidateCommunicationRecord)
+                .where(
+                    CandidateCommunicationRecord.organization_id == context.organization_id,
+                    CandidateCommunicationRecord.application_id == application_id,
+                )
+                .order_by(
+                    CandidateCommunicationRecord.created_at.desc(),
+                    CandidateCommunicationRecord.id,
+                )
+                .offset(offset)
+                .limit(limit)
+            ).scalars()
+            return [
+                cls._serialize(session, communication)
+                for communication in communications
+            ]
+
+    @classmethod
+    def dispatch(
+        cls,
+        communication_id: str,
+        context: TenantContext,
+    ) -> CommunicationResponse:
+        cls._require_mutation_role(context)
+        with SessionLocal() as session:
+            communication, campaign = cls._load_communication(
+                session, communication_id, context
+            )
+            RecruitmentCampaignService._assert_authorized(campaign, context)
+            cls._expect_status(communication, "approved")
+            if campaign.approval_state != "approved":
+                raise HTTPException(status_code=409, detail="Campaign approval is no longer active")
+        return cls.process_dispatched(communication_id) or cls.get(communication_id, context)
+
+    @classmethod
+    def candidate_response(
+        cls,
+        communication_id: str,
+        context: TenantContext,
+        payload: CommunicationResponseRequest,
+    ) -> CommunicationResponse:
+        if context.role != "candidate":
+            raise HTTPException(status_code=403, detail="Candidate access required")
+        now = datetime.now(UTC)
+        note = " ".join(payload.note.split()) if payload.note else None
+        with SessionLocal.begin() as session:
+            communication, campaign = cls._load_communication(
+                session, communication_id, context
+            )
+            application = session.execute(
+                select(RecruitmentApplicationRecord).where(
+                    RecruitmentApplicationRecord.id == communication.application_id,
+                    RecruitmentApplicationRecord.organization_id
+                    == context.organization_id,
+                )
+            ).scalar_one_or_none()
+            if application is None:
+                raise HTTPException(status_code=404, detail="Communication not found")
+            candidate = session.execute(
+                select(CandidateRecord).where(
+                    CandidateRecord.id == application.candidate_id,
+                    CandidateRecord.organization_id == context.organization_id,
+                    CandidateRecord.user_id == context.actor_user_id,
+                )
+            ).scalar_one_or_none()
+            if candidate is None:
+                raise HTTPException(status_code=404, detail="Communication not found")
+            if campaign.approval_state != "approved":
+                raise HTTPException(status_code=409, detail="Campaign approval is no longer active")
+            if communication.status not in {"sent", "delivered", "simulated"}:
+                raise HTTPException(status_code=409, detail="Communication is not available for response")
+            if communication.candidate_response_status is not None:
+                return cls._serialize(session, communication)
+            communication.candidate_response_status = payload.decision
+            communication.candidate_response_note = note
+            communication.candidate_response_at = now
+            cls._record_transition(
+                session,
+                communication,
+                context,
+                "candidate_communication_response",
+                payload.decision,
+                communication.status,
+                communication.status,
+                details={"response_note_recorded": note is not None},
+            )
+            cls._audit(
+                session,
+                communication,
+                context,
+                "candidate_communication_response_recorded",
+            )
+            return cls._serialize(session, communication)
+
+    @classmethod
     def discover_eligible(cls, limit: int) -> list[str]:
         if limit < 1:
             return []
@@ -721,6 +1021,8 @@ class CandidateCommunicationService:
                             == RecruitmentCampaignRecord.id,
                             RecruitmentCampaignExecutionRecord.organization_id
                             == RecruitmentCampaignRecord.organization_id,
+                            RecruitmentCampaignExecutionRecord.workflow_type
+                            == CAMPAIGN_LIFECYCLE_WORKFLOW,
                             RecruitmentCampaignExecutionRecord.status == "completed",
                         ),
                         or_(
@@ -763,7 +1065,46 @@ class CandidateCommunicationService:
         communication_id: str,
         provider: CommunicationProvider | EmailProvider | None = None,
     ) -> CommunicationResponse | None:
-        active_provider = create_email_provider() if provider is None else provider
+        if provider is None:
+            try:
+                active_provider = create_email_provider()
+            except EmailProviderConfigurationError:
+                with SessionLocal.begin() as session:
+                    communication = session.get(
+                        CandidateCommunicationRecord, communication_id
+                    )
+                    if communication is None:
+                        return None
+                    if communication.status not in {"approved", "retryable_failure"}:
+                        return None
+                    now = datetime.now(UTC)
+                    communication.status = "needs_attention"
+                    communication.delivery_status = None
+                    communication.failure_code = "provider_configuration_unavailable"
+                    communication.available_at = None
+                    communication.lease_token = None
+                    communication.lease_expires_at = None
+                    communication.updated_at = now
+                    cls._record_transition(
+                        session,
+                        communication,
+                        None,
+                        "communication_delivery_provider_unavailable",
+                        "provider_configuration_unavailable",
+                        "approved",
+                        "needs_attention",
+                        provider_name="smtp"
+                        if settings.EMAIL_PROVIDER.strip().lower() == "smtp"
+                        else "offline_simulation",
+                    )
+                    cls._audit_system(
+                        session,
+                        communication,
+                        "candidate_communication_provider_unavailable",
+                    )
+                    return cls._serialize(session, communication)
+        else:
+            active_provider = provider
         token = str(uuid4())
         now = datetime.now(UTC)
         retry_due = and_(
@@ -800,6 +1141,8 @@ class CandidateCommunicationService:
                         == CandidateCommunicationRecord.campaign_id,
                         RecruitmentCampaignExecutionRecord.organization_id
                         == CandidateCommunicationRecord.organization_id,
+                        RecruitmentCampaignExecutionRecord.workflow_type
+                        == CAMPAIGN_LIFECYCLE_WORKFLOW,
                         RecruitmentCampaignExecutionRecord.status == "completed",
                     ),
                     ~exists().where(
@@ -1488,6 +1831,12 @@ class CandidateCommunicationService:
             created_at=communication.created_at,
             updated_at=communication.updated_at,
             sent_at=communication.sent_at,
+            rejection_reason=communication.rejection_reason,
+            approved_subject=communication.approved_subject,
+            approved_body=communication.approved_body,
+            candidate_response_status=communication.candidate_response_status,
+            candidate_response_note=communication.candidate_response_note,
+            candidate_response_at=communication.candidate_response_at,
             events=[
                 CommunicationEventResponse(
                     event_type=event.event_type,

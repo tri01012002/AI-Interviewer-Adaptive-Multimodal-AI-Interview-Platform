@@ -35,6 +35,7 @@ from services.candidate_communication_service import (
     CommunicationDraftRequest,
 )
 from services.database import (
+    CAMPAIGN_LIFECYCLE_WORKFLOW,
     CAMPAIGN_WORKER_CONTROL_ID,
     AccessAuditRecord,
     CandidateAvailabilityRequestRecord,
@@ -57,6 +58,7 @@ from services.interview_scheduling_service import (
 )
 from services.lease_renewal import LeaseRenewal
 from services.recruitment_campaign_service import RecruitmentCampaignService
+from services.recruitment_workflow_engine import RegisteredCampaignWorkflowMixin
 from services.tenant_authorization import TenantContext
 
 logger = logging.getLogger(__name__)
@@ -287,7 +289,7 @@ class JobDesignAgent:
         )
 
 
-class RecruitmentCampaignOrchestrator:
+class RecruitmentCampaignOrchestrator(RegisteredCampaignWorkflowMixin):
     @staticmethod
     def _audit(
         session,
@@ -348,7 +350,9 @@ class RecruitmentCampaignOrchestrator:
                     )
                 execution = session.execute(
                     select(RecruitmentCampaignExecutionRecord).where(
-                        RecruitmentCampaignExecutionRecord.campaign_id == campaign_id
+                        RecruitmentCampaignExecutionRecord.campaign_id == campaign_id,
+                        RecruitmentCampaignExecutionRecord.workflow_type
+                        == CAMPAIGN_LIFECYCLE_WORKFLOW,
                     )
                 ).scalar_one_or_none()
                 if execution is None:
@@ -357,6 +361,9 @@ class RecruitmentCampaignOrchestrator:
                         campaign_id=campaign.id,
                         organization_id=campaign.organization_id,
                         requested_by_user_id=context.actor_user_id,
+                        workflow_type=CAMPAIGN_LIFECYCLE_WORKFLOW,
+                        workflow_version=1,
+                        idempotency_key=f"campaign-lifecycle:{campaign.id}",
                         status="pending",
                         max_attempts=MAX_ATTEMPTS,
                         created_at=now,
@@ -390,6 +397,8 @@ class RecruitmentCampaignOrchestrator:
                         RecruitmentCampaignExecutionRecord.campaign_id == campaign_id,
                         RecruitmentCampaignExecutionRecord.organization_id
                         == context.organization_id,
+                        RecruitmentCampaignExecutionRecord.workflow_type
+                        == CAMPAIGN_LIFECYCLE_WORKFLOW,
                     )
                 ).scalar_one_or_none()
                 if existing is None:
@@ -772,7 +781,9 @@ class RecruitmentCampaignOrchestrator:
                     == RecruitmentCampaignRecord.plan_version,
                     ~exists().where(
                         RecruitmentCampaignExecutionRecord.campaign_id
-                        == RecruitmentCampaignRecord.id
+                        == RecruitmentCampaignRecord.id,
+                        RecruitmentCampaignExecutionRecord.workflow_type
+                        == CAMPAIGN_LIFECYCLE_WORKFLOW,
                     ),
                 )
                 .order_by(RecruitmentCampaignRecord.updated_at)
@@ -793,7 +804,9 @@ class RecruitmentCampaignOrchestrator:
                             == RecruitmentCampaignRecord.plan_version,
                             ~exists().where(
                                 RecruitmentCampaignExecutionRecord.campaign_id
-                                == RecruitmentCampaignRecord.id
+                                == RecruitmentCampaignRecord.id,
+                                RecruitmentCampaignExecutionRecord.workflow_type
+                                == CAMPAIGN_LIFECYCLE_WORKFLOW,
                             ),
                         )
                     ).scalar_one_or_none()
@@ -807,6 +820,9 @@ class RecruitmentCampaignOrchestrator:
                             campaign.approval_decided_by_user_id
                             or campaign.owner_user_id
                         ),
+                        workflow_type=CAMPAIGN_LIFECYCLE_WORKFLOW,
+                        workflow_version=1,
+                        idempotency_key=f"campaign-lifecycle:{campaign.id}",
                         status="pending",
                         attempt_count=0,
                         max_attempts=MAX_ATTEMPTS,
@@ -852,7 +868,9 @@ class RecruitmentCampaignOrchestrator:
                     existing = session.execute(
                         select(RecruitmentCampaignExecutionRecord.id).where(
                             RecruitmentCampaignExecutionRecord.campaign_id
-                            == campaign_id
+                            == campaign_id,
+                            RecruitmentCampaignExecutionRecord.workflow_type
+                            == CAMPAIGN_LIFECYCLE_WORKFLOW,
                         )
                     ).scalar_one_or_none()
                 if existing is None:
@@ -879,6 +897,8 @@ class RecruitmentCampaignOrchestrator:
                         ),
                     )
                     .where(
+                        RecruitmentCampaignExecutionRecord.workflow_type
+                        == CAMPAIGN_LIFECYCLE_WORKFLOW,
                         or_(
                             and_(
                                 RecruitmentCampaignRecord.approval_state
@@ -942,6 +962,8 @@ class RecruitmentCampaignOrchestrator:
                 )
                 .where(
                     RecruitmentCampaignExecutionRecord.id == execution_id,
+                    RecruitmentCampaignExecutionRecord.workflow_type
+                    == CAMPAIGN_LIFECYCLE_WORKFLOW,
                 )
             ).one_or_none()
             if row is None:
@@ -964,6 +986,8 @@ class RecruitmentCampaignOrchestrator:
                     RecruitmentCampaignExecutionRecord.id == execution_id,
                     RecruitmentCampaignExecutionRecord.organization_id
                     == context.organization_id,
+                    RecruitmentCampaignExecutionRecord.workflow_type
+                    == CAMPAIGN_LIFECYCLE_WORKFLOW,
                 )
             ).scalar_one_or_none()
             if execution is None:
@@ -989,6 +1013,8 @@ class RecruitmentCampaignOrchestrator:
                 update(RecruitmentCampaignExecutionRecord)
                 .where(
                     RecruitmentCampaignExecutionRecord.id == execution_id,
+                    RecruitmentCampaignExecutionRecord.workflow_type
+                    == CAMPAIGN_LIFECYCLE_WORKFLOW,
                     RecruitmentCampaignExecutionRecord.status == "running",
                     RecruitmentCampaignExecutionRecord.lease_token == lease_token,
                     RecruitmentCampaignExecutionRecord.lease_expires_at > now,
@@ -1021,6 +1047,8 @@ class RecruitmentCampaignOrchestrator:
                     RecruitmentCampaignExecutionRecord.id == execution_id,
                     RecruitmentCampaignExecutionRecord.organization_id
                     == context.organization_id,
+                    RecruitmentCampaignExecutionRecord.workflow_type
+                    == CAMPAIGN_LIFECYCLE_WORKFLOW,
                 )
             ).scalar_one_or_none()
             if execution is None:
@@ -1312,6 +1340,8 @@ class RecruitmentCampaignOrchestrator:
                 update(RecruitmentCampaignExecutionRecord)
                 .where(
                     RecruitmentCampaignExecutionRecord.id == execution_id,
+                    RecruitmentCampaignExecutionRecord.workflow_type
+                    == CAMPAIGN_LIFECYCLE_WORKFLOW,
                     RecruitmentCampaignExecutionRecord.status == "running",
                     RecruitmentCampaignExecutionRecord.lease_token == lease_token,
                     RecruitmentCampaignExecutionRecord.lease_expires_at > now,

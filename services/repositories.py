@@ -14,6 +14,7 @@ from services.database import (
     CandidateRecord,
     InterviewAssessmentRecord,
     InterviewCompetencyStateRecord,
+    InterviewCriterionAssessmentRecord,
     InterviewEvidenceRecord,
     InterviewQuestionRecord,
     InterviewRecord,
@@ -349,6 +350,34 @@ class EvaluationRepository:
             evaluator_version=assessment.evaluator_version,
         )
         session.add(assessment_record)
+        for criterion in result.criterion_assessments:
+            session.add(
+                InterviewCriterionAssessmentRecord(
+                    interview_id=interview_id,
+                    turn_id=turn.id,
+                    question_id=question_id,
+                    criterion_id=criterion.criterion_id,
+                    criterion_name=criterion.criterion_name,
+                    assessment_status=criterion.status.value,
+                    evidence_json=json.dumps(
+                        [
+                            item.model_dump(mode="json")
+                            for item in criterion.evidence
+                        ],
+                        ensure_ascii=False,
+                    ),
+                    explanation=criterion.explanation,
+                    evidence_verification_status=(
+                        criterion.evidence_verification_status
+                    ),
+                    limitations_json=json.dumps(
+                        criterion.limitations, ensure_ascii=False
+                    ),
+                    confidence=criterion.confidence,
+                    evaluator_type=assessment.evaluator_type,
+                    evaluator_version=assessment.evaluator_version,
+                )
+            )
         competency = session.execute(
             select(InterviewCompetencyStateRecord).where(
                 InterviewCompetencyStateRecord.interview_id == interview_id,
@@ -404,7 +433,12 @@ class TurnRepository:
         return True
 
     def create_processing(
-        self, session: Session, interview_id: str, turn_id: str, answer: str
+        self,
+        session: Session,
+        interview_id: str,
+        turn_id: str,
+        answer: str,
+        transcript_segments: list[dict[str, Any]] | None = None,
     ) -> InterviewTurnRecord:
         sequence_number = (session.scalar(
             select(func.count(InterviewTurnRecord.id)).where(
@@ -417,6 +451,11 @@ class TurnRepository:
             sequence_number=sequence_number,
             status="received",
             candidate_answer=answer,
+            transcript_segments_json=(
+                json.dumps(transcript_segments, ensure_ascii=False)
+                if transcript_segments
+                else None
+            ),
             started_at=datetime.now(),
         )
         session.add(turn)

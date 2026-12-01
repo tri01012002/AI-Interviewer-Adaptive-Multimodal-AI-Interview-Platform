@@ -90,14 +90,18 @@ async def delete_candidate(
     candidate_id: str,
     context: TenantContext = Depends(tenant_context),
 ):
-    if not CandidateStore.delete(
-        candidate_id,
-        context.actor_user_id,
-        context.role,
-        context.organization_id,
-    ):
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Candidate not found")
-    return {"deleted": True, "candidate_id": candidate_id}
+    raise HTTPException(
+        status_code=status.HTTP_405_METHOD_NOT_ALLOWED,
+        detail={
+            "code": "candidate_hard_delete_unsupported",
+            "message": (
+                "Candidate records are retained as tombstones. Use "
+                "DELETE /api/v1/candidates/{candidate_id}/personal-data "
+                "to erase personal data."
+            ),
+        },
+        headers={"Allow": "GET, PATCH"},
+    )
 
 
 @router.delete("/candidates/{candidate_id}/personal-data", tags=["Candidate"])

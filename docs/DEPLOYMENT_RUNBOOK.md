@@ -1,7 +1,7 @@
 # Deployment Runbook
 
-Provider-neutral procedure for running the backend: one FastAPI API process
-(or several behind a load balancer), one or more recruitment campaign worker
+Provider-neutral procedure for running the backend: one FastAPI API process per
+container, one or more recruitment campaign worker
 processes, PostgreSQL, Redis and private persistent file storage. This
 document makes no Kubernetes or high-availability claims; it describes what the
 code does today and what an operator must provide. Section 15 records what was
@@ -32,17 +32,20 @@ and list values must be JSON arrays.
 | Variable | Production value | Notes |
 | --- | --- | --- |
 | `ENVIRONMENT` | `production` | Enables the startup safety checks (section 3). `development`/`test` run `create_all` + optional admin bootstrap; never use them in production. |
+| `API_WORKERS` | `1` | Production supports one Uvicorn worker per API container because metrics use process-local registries. Scale using separate API replicas. |
 | `SECRET_KEY` | `<random, >= 32 chars>` | JWT signing key, e.g. `python -c "import secrets; print(secrets.token_urlsafe(48))"`. Rotating it invalidates all tokens. |
 | `DATABASE_URL` | `postgresql+psycopg2://<user>:<password>@<host>:5432/<db>` | Used by API, worker and Alembic (`alembic/env.py` reads it). Add `?sslmode=require` for a remote DB. |
-| `REDIS_URL` | `redis://<host>:6379/0` (`rediss://` for TLS) | The API **refuses to start** if set and unreachable (verified). Empty disables Redis (single-process only; not for multi-instance). |
+| `REDIS_URL` | `redis://<host>:6379/0` (`rediss://` for TLS) | Required in production for shared rate limits. The client is created at startup; `/health/ready` verifies connectivity and returns 503 when unavailable. Empty disables Redis (single-process development only). |
 | `ALLOWED_ORIGINS` | `["https://<frontend-host>"]` | JSON array. |
 | `ENABLE_DEV_ADMIN_BOOTSTRAP` | `false` | Startup fails in production if `true`. |
 | `STORAGE_PATH` | absolute path, e.g. `/var/lib/ai-interviewer/storage` | Report exports (`<STORAGE_PATH>/reports/<org>/<interview>/`). Relative paths resolve against the CWD. |
 | `CV_STORAGE_PATH` | absolute path, e.g. `/var/lib/ai-interviewer/private_cv` | Candidate CVs. Relative paths resolve against the repository root. Must not be a symlink. |
 | `STORAGE_TYPE` | `local` | Only `local` is implemented for CVs. |
-| `LOG_LEVEL` | `info` | `debug` switches to plain-text logs. |
+| `LOG_LEVEL` | `info` | Application logs remain structured JSON; `debug` changes verbosity only. |
+| `RATE_LIMIT_ENABLED` / `RATE_LIMIT_FAIL_OPEN` | `true` / `false` | Both production rate limiting and fail-closed Redis errors are required by startup validation. |
+| `VOICE_RATE_LIMIT` | `60` | Maximum completed voice-answer submissions per authenticated user per fixed 60-second window. |
 | `LLM_PROVIDER` / `EMBEDDING_PROVIDER` | `none` or `openai` | `openai` requires `OPENAI_API_KEY=<secret>`, `OPENAI_MODEL`. Provider construction refuses an incomplete selection (raised when the provider is first built, not at API startup). |
-| `STT_PROVIDER` / `TTS_PROVIDER` | `fake` or real | Real voice needs `ASSEMBLY_AI_API_KEY=<secret>`, `ELEVEN_LABS_API_KEY=<secret>`, `ELEVEN_LABS_VOICE_ID`, `TTS_MODEL`. |
+| `STT_PROVIDER` / `TTS_PROVIDER` | `none` by default; explicitly choose `fake` for synthetic testing or a real provider | Real voice needs `ASSEMBLY_AI_API_KEY=<secret>`, `ELEVEN_LABS_API_KEY=<secret>`, `ELEVEN_LABS_VOICE_ID`, `TTS_MODEL`. AssemblyAI uses utterance-buffered pre-recorded transcription, not streaming STT. |
 | `EMAIL_PROVIDER` | `offline_simulation` or `smtp` | `smtp` needs `EMAIL_SMTP_HOST`, `EMAIL_SMTP_PORT` (587, STARTTLS), `EMAIL_SMTP_USERNAME`, `EMAIL_SMTP_PASSWORD=<secret>`, `EMAIL_SMTP_FROM`. |
 | `CAMPAIGN_WORKER_*` | defaults | `POLL_SECONDS` 2, `CONCURRENCY` 2, `LEASE_SECONDS` 120, retry base/max 5/300 s. |
 | `DB_POOL_SIZE`, `DB_MAX_OVERFLOW` | 5 / 10 | Per process. Size PostgreSQL `max_connections` for (API processes + workers) x (pool + overflow) + migration/backup headroom. |
@@ -53,19 +56,31 @@ email and calls the LLM provider). Verify each real provider once with
 
 ## 3. Production safety settings (enforced in code)
 
+`config/production.py::validate_production_configuration()` is shared by the API
+and campaign worker. It validates required production settings before either
+starts. The API additionally rejects `API_WORKERS != 1`.
+
+The worker checks PostgreSQL connectivity and pings Redis before processing
+jobs, then disposes its SQLAlchemy engine on shutdown. The Redis probe is closed
+before work begins.
+
 `apps/api/main.py::validate_production_security()` runs at API startup when
 `ENVIRONMENT=production` and aborts startup (uvicorn exits with code 3) if:
 
 * `SECRET_KEY` is the default placeholder or shorter than 32 characters;
-* `ENABLE_DEV_ADMIN_BOOTSTRAP=true`.
+* `ENABLE_DEV_ADMIN_BOOTSTRAP=true`;
+* `DATABASE_URL` does not use a PostgreSQL driver;
+* `DEBUG=true`, rate limiting is disabled, `RATE_LIMIT_FAIL_OPEN=true`, or
+  `REDIS_URL` is empty;
+* `API_WORKERS` is not `1`.
 
 Also enforced: `create_all`/admin bootstrap only run for `development`/`test`;
 `services/email_provider.create_email_provider()` refuses SMTP when
 `ENVIRONMENT=test`; `integrations/llm_providers/provider.validate_provider_settings`
-refuses `LLM_PROVIDER=openai` without a key when the provider is built. **Not** enforced (operator
-responsibility): `DEBUG=false`, restrictive `ALLOWED_ORIGINS`, TLS termination,
-non-root container user. Note: the worker does not run
-`validate_production_security()`.
+refuses `LLM_PROVIDER=openai` without a key when the provider is built. API Redis
+connectivity is checked by readiness; the worker checks it before processing. Restrictive
+`ALLOWED_ORIGINS` and TLS termination remain operator responsibilities. The
+worker applies the shared settings checks independently and does not import the API app.
 
 ## 4. Image build
 
@@ -121,12 +136,13 @@ downgrade against production without first testing it on a restored copy.
 
 ```bash
 uvicorn apps.api.main:app --host 0.0.0.0 --port 8000 --workers 1 \
-  --proxy-headers --forwarded-allow-ips '<load-balancer-ip>' --timeout-graceful-shutdown 30
+  --proxy-headers --forwarded-allow-ips '<load-balancer-ip>' --timeout-graceful-shutdown 30 \
+  --no-access-log
 ```
 
-Scale with more processes/instances behind a load balancer rather than many
-`--workers` in one container (one process per container keeps signals and
-health checks simple). WebSocket interviews are long-lived connections; the
+Use `API_WORKERS=1`; production startup rejects other values because metrics
+are process-local. Scale with separate API containers/replicas, scraped
+individually, rather than multiple Uvicorn workers in one container. WebSocket interviews are long-lived connections; the
 load balancer needs WebSocket support and idle timeouts above
 `VOICE_WS_IDLE_TIMEOUT_SECONDS` (300 s).
 
@@ -135,7 +151,8 @@ load balancer needs WebSocket support and idle timeouts above
 | Endpoint | Use | Behavior |
 | --- | --- | --- |
 | `GET /health/live` (alias `/liveness`) | Liveness | 200 `{"alive": true}` while the process serves requests; no dependency checks. |
-| `GET /health/ready` (alias `/readiness`) | Readiness | 200 `{"ready": true, "checks": {"database": true, "redis": true}}`; 503 with the failing check otherwise. Opens a new DB engine and Redis client per call - probe every 10-15 s, not faster. |
+| `GET /health/ready` (alias `/readiness`) | API readiness | 200 `{"ready": true, "checks": {"database": true, "redis": true}}`; 503 with the failing check otherwise. Uses the existing DB engine and Redis client. |
+| `GET /health/worker/ready` | Campaign worker readiness | 200 when the persisted worker heartbeat is healthy and the worker is not paused; otherwise 503. It is a separate probe and is not included in API readiness. |
 | `GET /health` | Info | 200 with version and environment. |
 
 Suggested: liveness every 10 s, timeout 5 s, 3 failures; readiness every 10 s,
@@ -183,16 +200,26 @@ python -m services.recruitment_campaign_worker resume
   overwrite the new owner's result. This is at-least-once, not exactly-once:
   an SMTP send interrupted after DATA is recorded as `unknown` and is not
   blindly retried. `status` shows `expired_leases` / `*_retryable_due` counts.
+* **Scheduling notifications.** Schedule events persist candidate/recruiter
+  notification intents in the same transaction. The worker currently drains
+  them as `recorded_offline`; this records processing only and sends no email
+  or SMS. Event/recipient idempotency keys prevent duplicate intents, and
+  candidate erasure suppresses retained intents.
 * Multiple workers are safe (verified in `tests/postgres` multi-worker suites
   on PostgreSQL); SQLite is development-only.
 
 ## 8. Logs
 
-API application logs are JSON lines on stdout (`utils/logger.py`), e.g.
+API application logs are JSON lines on stdout (`utils/logger.py`) in all log levels, e.g.
 `{"message": "Starting AI Interviewer", "environment": "production", "version": "0.1.0", "timestamp": "...", "level": "INFO", "logger": "apps.api.main"}`
-with `request_id` on request-scoped records. Uvicorn's own startup and access
-lines are plain text (`INFO:     127.0.0.1:50973 - "GET /health HTTP/1.1" 200 OK`).
-`LOG_LEVEL=debug` switches application logs to plain text. The worker CLI logs
+with `request_id` on request-scoped records. Application fields and free-text
+messages redact credentials, emails, and sensitive candidate data; identifier
+fields are pseudonymized. The API disables Uvicorn access logging at startup,
+and supported launch commands also pass `--no-access-log`, because WebSocket
+authentication tokens are currently sent in the query string. The application
+emits a structured request summary with the route template instead of the raw
+path or query. Uvicorn startup lines remain
+plain text. The worker CLI logs
 plain text (`%(asctime)s %(levelname)s %(name)s %(message)s`). Errors log
 `failure_type` (exception class) rather than messages. Ship stdout to your log
 platform; do not log request bodies.
@@ -375,6 +402,12 @@ stack or real Redis was run**. No provider was called.
 | `.env.example` loads | `Settings(_env_file=".env.example")` | Before fix: `SettingsError` (ALLOWED_ORIGINS) and 51 `extra_forbidden` errors; after fix: loads |
 | Cleanup | `DROP DATABASE ... WITH (FORCE)` for both test DBs | no `test_m13i_*` databases remain |
 
+The `Redis unreachable` result above is historical and does not describe the
+current code path: `RedisClient` construction is lazy, while `/health/ready`
+performs the connectivity check and returns 503 on failure. The current unit
+coverage uses a synthetic Redis client; no real Redis outage test was run for
+TASK 8.
+
 Not verified: container images, `docker compose`, real Redis, TLS, multiple
 API instances, shared storage, restore of file storage, provider calls,
 behavior under load.
@@ -404,3 +437,30 @@ commands and results.
 * Legacy `@app.on_event` startup/shutdown handlers in `apps/api/main.py` do
   not run because a lifespan is configured (their log lines never appear;
   harmless).
+
+## 17. TASK 8 worktree verification (not release evidence)
+
+The current worktree adds JSON log redaction, bounded database/Redis/RAG/voice
+metrics, worker readiness, stricter production rate-limit configuration, and
+per-user voice-answer limiting. Supported API launch commands disable Uvicorn
+access logs because voice WebSocket tokens are currently passed in query
+strings. The application request summary logs route templates without query
+strings.
+
+Offline checks used disposable SQLite and synthetic providers. The broad unit
+run reported **675 passed, 7 failed, 4 skipped** before the final startup-guard
+and access-log changes. After those changes, focused observability/voice/logging
+tests passed (41), production-guard tests passed (6), and the recruitment
+journey tests passed (9). The settings-default test passed when rerun without
+the broad test command's explicit fake-STT/TTS environment overrides. The
+remaining broad-suite failures are unrelated to TASK 8 changes: a migration
+test expects the old `g21` head while current `alembic heads` reports `g24`;
+four retrieval-source assertions expect sources that are not selected by the
+question-based retrieval query; and one static support-audit coverage test
+does not traverse FastAPI 0.151's lazy `_IncludedRouter` entries. The
+support-audit request behavior tests passed.
+
+Focused Ruff checks, Python compilation, and `git diff --check` passed.
+PostgreSQL, real Redis, Docker image build/inspection, GitHub Actions, live
+providers, multi-instance behavior, and load testing were not performed. These
+results are local test evidence only and do not establish production readiness.

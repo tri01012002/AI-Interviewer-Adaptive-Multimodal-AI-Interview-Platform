@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from apps.api.main import app
 from config.settings import Settings
@@ -35,6 +38,11 @@ from services.recruitment_campaign_worker import (
 )
 from services.recruitment_campaign_worker import (
     main as worker_main,
+)
+from services.recruitment_workflow_engine import (
+    READINESS_WORKFLOW,
+    WORKFLOW_DEFINITIONS,
+    WorkflowRetryableError,
 )
 from services.tenant_authorization import TenantContext
 from tests.unit.tenant_test_utils import (
@@ -1026,6 +1034,565 @@ def test_retry_limit_stops_and_records_actionable_failure(client: TestClient):
     )
     assert unchanged.status == "needs_attention"
     assert provider.calls == 3
+
+
+def test_registered_campaign_workflow_is_idempotent_and_resumable(
+    client: TestClient,
+):
+    tenant = create_tenant(client)
+    campaign_id = create_campaign(client, tenant)
+    headers = tenant_headers(tenant.recruiter_headers, tenant.organization_id)
+
+    pending = client.post(
+        f"/api/v1/recruitment-campaigns/{campaign_id}/workflows",
+        headers=headers,
+    )
+    assert pending.status_code == 409
+
+    approve_campaign(client, tenant, campaign_id)
+    headers["X-Request-ID"] = "task9-workflow-request"
+    created = client.post(
+        f"/api/v1/recruitment-campaigns/{campaign_id}/workflows",
+        headers=headers,
+    )
+    duplicate = client.post(
+        f"/api/v1/recruitment-campaigns/{campaign_id}/workflows",
+        headers=headers,
+    )
+    assert created.status_code == 202, created.text
+    assert duplicate.status_code == 202, duplicate.text
+    assert created.json()["id"] == duplicate.json()["id"]
+    assert created.json()["correlation_id"] == "task9-workflow-request"
+    assert created.json()["status"] == "pending"
+
+    completed = RecruitmentCampaignOrchestrator.run_registered_workflow_dispatched(
+        created.json()["id"]
+    )
+    assert completed is not None
+    assert completed.status == "completed"
+    assert [step.step_key for step in completed.steps] == [
+        "validate_campaign",
+        "validate_configuration",
+        "prepare_execution_snapshot",
+        "verify_downstream_readiness",
+        "complete_workflow",
+    ]
+    assert all(step.status == "completed" for step in completed.steps)
+    assert all(step.output_source == "deterministic" for step in completed.steps)
+    assert completed.steps[-1].output == {"outcome": "ready"}
+    assert client.post(
+        f"/api/v1/recruitment-campaigns/{campaign_id}/workflows/{completed.id}/retry",
+        headers=headers,
+    ).status_code == 409
+    assert client.post(
+        f"/api/v1/recruitment-campaigns/{campaign_id}/workflows/{completed.id}/cancel",
+        headers=headers,
+    ).status_code == 409
+
+    history = client.get(
+        f"/api/v1/recruitment-campaigns/{campaign_id}/workflows?limit=1&offset=0",
+        headers=headers,
+    )
+    assert history.status_code == 200, history.text
+    assert history.json()["total"] == 1
+    assert history.json()["items"][0]["id"] == completed.id
+
+    with SessionLocal() as session:
+        audit_actions = {
+            action
+            for (action,) in session.query(AccessAuditRecord.action)
+            .filter_by(
+                resource_type="recruitment_campaign_workflow",
+                resource_id=completed.id,
+            )
+            .all()
+        }
+    assert "campaign_workflow_requested" in audit_actions
+    assert "campaign_workflow_completed" in audit_actions
+
+
+def test_registered_workflow_controls_and_tenant_isolation(client: TestClient):
+    tenant = create_tenant(client)
+    other_tenant = create_tenant(client, name="Other Synthetic Organization")
+    campaign_id = create_campaign(client, tenant)
+    approve_campaign(client, tenant, campaign_id)
+    headers = tenant_headers(tenant.recruiter_headers, tenant.organization_id)
+    path = f"/api/v1/recruitment-campaigns/{campaign_id}/workflows"
+    created = client.post(path, headers=headers)
+    assert created.status_code == 202, created.text
+    workflow_id = created.json()["id"]
+
+    other_headers = tenant_headers(
+        other_tenant.recruiter_headers, other_tenant.organization_id
+    )
+    hidden = client.get(f"{path}/{workflow_id}", headers=other_headers)
+    assert hidden.status_code == 404
+    for action in ("pause", "resume", "retry", "cancel"):
+        denied = client.post(
+            f"{path}/{workflow_id}/{action}", headers=other_headers
+        )
+        assert denied.status_code == 404
+        assert workflow_id not in denied.text
+
+    paused = client.post(f"{path}/{workflow_id}/pause", headers=headers)
+    assert paused.status_code == 200, paused.text
+    assert paused.json()["status"] == "paused"
+    repeated_pause = client.post(f"{path}/{workflow_id}/pause", headers=headers)
+    assert repeated_pause.status_code == 200, repeated_pause.text
+    assert workflow_id not in RecruitmentCampaignOrchestrator.discover_registered_workflows(20)
+
+    resumed = client.post(f"{path}/{workflow_id}/resume", headers=headers)
+    assert resumed.status_code == 200, resumed.text
+    assert resumed.json()["status"] == "pending"
+    cancelled = client.post(f"{path}/{workflow_id}/cancel", headers=headers)
+    assert cancelled.status_code == 200, cancelled.text
+    assert cancelled.json()["status"] == "cancelled"
+    cancelled_retry = client.post(f"{path}/{workflow_id}/retry", headers=headers)
+    assert cancelled_retry.status_code == 409
+    assert workflow_id not in RecruitmentCampaignOrchestrator.discover_registered_workflows(20)
+    with SessionLocal() as session:
+        audit_actions = list(
+            session.execute(
+                select(AccessAuditRecord.action).where(
+                    AccessAuditRecord.resource_type == "recruitment_campaign_workflow",
+                    AccessAuditRecord.resource_id == workflow_id,
+                )
+            ).scalars()
+        )
+    assert {
+        "campaign_workflow_requested",
+        "campaign_workflow_paused",
+        "campaign_workflow_resumed",
+        "campaign_workflow_cancelled",
+    } <= set(audit_actions)
+    assert audit_actions.count("campaign_workflow_paused") == 2
+    assert "campaign_workflow_retried" not in audit_actions
+
+
+def test_registered_workflow_retries_and_recovers_expired_claim(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+):
+    tenant = create_tenant(client)
+    campaign_id = create_campaign(client, tenant)
+    approve_campaign(client, tenant, campaign_id)
+    context = recruiter_context(tenant)
+    headers = tenant_headers(tenant.recruiter_headers, tenant.organization_id)
+    path = f"/api/v1/recruitment-campaigns/{campaign_id}/workflows"
+    created = client.post(path, headers=headers)
+    assert created.status_code == 202, created.text
+    workflow_id = created.json()["id"]
+
+    original = WORKFLOW_DEFINITIONS[READINESS_WORKFLOW]
+
+    def temporary_failure(_campaign, _outputs):
+        raise WorkflowRetryableError(
+            "temporary_readiness_failure",
+            "A temporary dependency failure occurred.",
+        )
+
+    monkeypatch.setitem(
+        WORKFLOW_DEFINITIONS,
+        READINESS_WORKFLOW,
+        (replace(original[0], handler=temporary_failure), *original[1:]),
+    )
+    failed = RecruitmentCampaignOrchestrator.run_registered_workflow_dispatched(
+        workflow_id
+    )
+    assert failed is not None
+    assert failed.status == "retryable_failure"
+    assert failed.steps[0].failure_code == "temporary_readiness_failure"
+    assert failed.available_at is not None
+    assert workflow_id not in RecruitmentCampaignOrchestrator.discover_registered_workflows(20)
+
+    retried = client.post(f"{path}/{workflow_id}/retry", headers=headers)
+    assert retried.status_code == 200, retried.text
+    assert retried.json()["status"] == "pending"
+    monkeypatch.setitem(WORKFLOW_DEFINITIONS, READINESS_WORKFLOW, original)
+
+    token = RecruitmentCampaignOrchestrator._claim_registered_workflow(
+        workflow_id, context
+    )
+    assert token is not None
+    prepared = RecruitmentCampaignOrchestrator._prepare_registered_workflow_step(
+        workflow_id, token, context
+    )
+    assert prepared is not None
+    assert prepared["definition"].key == "validate_campaign"
+    with SessionLocal.begin() as session:
+        run = session.get(RecruitmentCampaignExecutionRecord, workflow_id)
+        assert run is not None
+        run.lease_expires_at = datetime.now(UTC) - timedelta(seconds=1)
+
+    assert workflow_id in RecruitmentCampaignOrchestrator.discover_registered_workflows(20)
+    recovered = RecruitmentCampaignOrchestrator.run_registered_workflow_dispatched(
+        workflow_id
+    )
+    assert recovered is not None
+    assert recovered.status == "completed"
+    assert recovered.steps[0].attempt_count == 3
+
+
+def test_registered_workflow_transition_matrix():
+    allowed = {
+        "pending": {"running", "paused", "cancelled", "failed"},
+        "running": {
+            "running",
+            "paused",
+            "retryable_failure",
+            "completed",
+            "failed",
+            "cancelled",
+        },
+        "paused": {"pending", "cancelled", "failed"},
+        "retryable_failure": {
+            "running",
+            "pending",
+            "paused",
+            "failed",
+            "cancelled",
+        },
+        "failed": {"pending", "cancelled"},
+        "completed": set(),
+        "cancelled": set(),
+    }
+    for current_status, next_statuses in allowed.items():
+        for next_status in allowed:
+            run = SimpleNamespace(status=current_status)
+            if next_status == current_status:
+                assert not RecruitmentCampaignOrchestrator._workflow_transition(
+                    run, next_status
+                )
+                assert run.status == current_status
+            elif next_status in next_statuses:
+                assert RecruitmentCampaignOrchestrator._workflow_transition(
+                    run, next_status
+                )
+                assert run.status == next_status
+            else:
+                with pytest.raises(HTTPException) as error:
+                    RecruitmentCampaignOrchestrator._workflow_transition(
+                        run, next_status
+                    )
+                assert error.value.status_code == 409
+                assert run.status == current_status
+
+
+def _expire_registered_workflow_lease(workflow_id: str) -> None:
+    with SessionLocal.begin() as session:
+        run = session.get(RecruitmentCampaignExecutionRecord, workflow_id)
+        assert run is not None
+        run.lease_expires_at = datetime.now(UTC) - timedelta(seconds=1)
+
+
+def test_registered_workflow_recovers_crash_immediately_after_claim(client: TestClient):
+    tenant = create_tenant(client)
+    campaign_id = create_campaign(client, tenant)
+    approve_campaign(client, tenant, campaign_id)
+    context = recruiter_context(tenant)
+    headers = tenant_headers(tenant.recruiter_headers, tenant.organization_id)
+    created = client.post(
+        f"/api/v1/recruitment-campaigns/{campaign_id}/workflows",
+        headers=headers,
+    )
+    assert created.status_code == 202, created.text
+
+    workflow_id = created.json()["id"]
+    token = RecruitmentCampaignOrchestrator._claim_registered_workflow(
+        workflow_id, context
+    )
+    assert token is not None
+    _expire_registered_workflow_lease(workflow_id)
+
+    recovered = RecruitmentCampaignOrchestrator.run_registered_workflow_dispatched(
+        workflow_id
+    )
+    assert recovered is not None
+    assert recovered.status == "completed"
+    assert recovered.attempt_count == 2
+    assert recovered.steps[0].attempt_count == 1
+
+
+def test_registered_workflow_reexecutes_handler_after_worker_crash(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+):
+    tenant = create_tenant(client)
+    campaign_id = create_campaign(client, tenant)
+    approve_campaign(client, tenant, campaign_id)
+    headers = tenant_headers(tenant.recruiter_headers, tenant.organization_id)
+    created = client.post(
+        f"/api/v1/recruitment-campaigns/{campaign_id}/workflows",
+        headers=headers,
+    )
+    assert created.status_code == 202, created.text
+    workflow_id = created.json()["id"]
+
+    original = WORKFLOW_DEFINITIONS[READINESS_WORKFLOW]
+    invocations = 0
+
+    def crash_once(campaign, outputs):
+        nonlocal invocations
+        invocations += 1
+        if invocations == 1:
+            raise SystemExit("synthetic worker crash during handler")
+        return original[0].handler(campaign, outputs)
+
+    monkeypatch.setitem(
+        WORKFLOW_DEFINITIONS,
+        READINESS_WORKFLOW,
+        (replace(original[0], handler=crash_once), *original[1:]),
+    )
+    with pytest.raises(SystemExit, match="synthetic worker crash"):
+        RecruitmentCampaignOrchestrator.run_registered_workflow_dispatched(workflow_id)
+
+    with SessionLocal() as session:
+        run = session.get(RecruitmentCampaignExecutionRecord, workflow_id)
+        step = (
+            session.query(RecruitmentCampaignExecutionStepRecord)
+            .filter_by(execution_id=workflow_id, step_key="validate_campaign")
+            .one()
+        )
+        assert run is not None and run.status == "running"
+        assert step.status == "running" and step.output_json is None
+
+    _expire_registered_workflow_lease(workflow_id)
+    recovered = RecruitmentCampaignOrchestrator.run_registered_workflow_dispatched(
+        workflow_id
+    )
+    assert recovered is not None and recovered.status == "completed"
+    assert invocations == 2
+    assert recovered.steps[0].attempt_count == 2
+
+
+def test_registered_workflow_crash_after_handler_preserves_completed_steps(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+):
+    tenant = create_tenant(client)
+    campaign_id = create_campaign(client, tenant)
+    approve_campaign(client, tenant, campaign_id)
+    headers = tenant_headers(tenant.recruiter_headers, tenant.organization_id)
+    created = client.post(
+        f"/api/v1/recruitment-campaigns/{campaign_id}/workflows",
+        headers=headers,
+    )
+    assert created.status_code == 202, created.text
+    workflow_id = created.json()["id"]
+
+    original = WORKFLOW_DEFINITIONS[READINESS_WORKFLOW]
+    calls = {"validate_campaign": 0, "validate_configuration": 0}
+    definitions = []
+    for definition in original:
+        if definition.key not in calls:
+            definitions.append(definition)
+            continue
+        handler = definition.handler
+
+        def counted(campaign, outputs, *, key=definition.key, wrapped=handler):
+            calls[key] += 1
+            return wrapped(campaign, outputs)
+
+        definitions.append(replace(definition, handler=counted))
+    monkeypatch.setitem(WORKFLOW_DEFINITIONS, READINESS_WORKFLOW, tuple(definitions))
+
+    original_complete = (
+        RecruitmentCampaignOrchestrator._complete_registered_workflow_step
+    )
+
+    def fail_before_second_step_persist(
+        workflow_id_arg, step_id, output_json, lease_token, context
+    ):
+        if calls["validate_configuration"] == 1:
+            raise RuntimeError("synthetic crash before step persistence")
+        return original_complete(
+            workflow_id_arg, step_id, output_json, lease_token, context
+        )
+
+    monkeypatch.setattr(
+        RecruitmentCampaignOrchestrator,
+        "_complete_registered_workflow_step",
+        fail_before_second_step_persist,
+    )
+    with pytest.raises(RuntimeError, match="before step persistence"):
+        RecruitmentCampaignOrchestrator.run_registered_workflow_dispatched(workflow_id)
+
+    with SessionLocal() as session:
+        completed_step = (
+            session.query(RecruitmentCampaignExecutionStepRecord)
+            .filter_by(execution_id=workflow_id, step_key="validate_campaign")
+            .one()
+        )
+        interrupted_step = (
+            session.query(RecruitmentCampaignExecutionStepRecord)
+            .filter_by(
+                execution_id=workflow_id, step_key="validate_configuration"
+            )
+            .one()
+        )
+        assert completed_step.status == "completed"
+        assert completed_step.attempt_count == 1
+        assert interrupted_step.status == "running"
+        assert interrupted_step.output_json is None
+
+    monkeypatch.setattr(
+        RecruitmentCampaignOrchestrator,
+        "_complete_registered_workflow_step",
+        original_complete,
+    )
+    _expire_registered_workflow_lease(workflow_id)
+    recovered = RecruitmentCampaignOrchestrator.run_registered_workflow_dispatched(
+        workflow_id
+    )
+    assert recovered is not None and recovered.status == "completed"
+    assert calls == {"validate_campaign": 1, "validate_configuration": 2}
+    assert recovered.steps[0].attempt_count == 1
+    assert recovered.steps[1].attempt_count == 2
+
+
+def test_registered_workflow_completion_commit_failure_rolls_back(
+    client: TestClient,
+):
+    tenant = create_tenant(client)
+    campaign_id = create_campaign(client, tenant)
+    approve_campaign(client, tenant, campaign_id)
+    headers = tenant_headers(tenant.recruiter_headers, tenant.organization_id)
+    created = client.post(
+        f"/api/v1/recruitment-campaigns/{campaign_id}/workflows",
+        headers=headers,
+    )
+    assert created.status_code == 202, created.text
+    workflow_id = created.json()["id"]
+
+    def fail_completed_workflow_commit(session):
+        if any(
+            isinstance(record, RecruitmentCampaignExecutionRecord)
+            and record.workflow_type == READINESS_WORKFLOW
+            and record.status == "completed"
+            for record in session.identity_map.values()
+        ):
+            raise RuntimeError("synthetic workflow commit failure")
+
+    event.listen(SessionLocal.class_, "before_commit", fail_completed_workflow_commit)
+    try:
+        with pytest.raises(RuntimeError, match="workflow commit failure"):
+            RecruitmentCampaignOrchestrator.run_registered_workflow_dispatched(
+                workflow_id
+            )
+    finally:
+        event.remove(
+            SessionLocal.class_, "before_commit", fail_completed_workflow_commit
+        )
+
+    with SessionLocal() as session:
+        run = session.get(RecruitmentCampaignExecutionRecord, workflow_id)
+        final_step = (
+            session.query(RecruitmentCampaignExecutionStepRecord)
+            .filter_by(execution_id=workflow_id, step_key="complete_workflow")
+            .one()
+        )
+        completion_audits = session.execute(
+            select(AccessAuditRecord.id).where(
+                AccessAuditRecord.resource_type == "recruitment_campaign_workflow",
+                AccessAuditRecord.resource_id == workflow_id,
+                AccessAuditRecord.action == "campaign_workflow_completed",
+            )
+        ).scalars().all()
+        assert run is not None and run.status == "running"
+        assert run.completed_at is None
+        assert final_step.status == "running" and final_step.output_json is None
+        assert completion_audits == []
+
+    _expire_registered_workflow_lease(workflow_id)
+    recovered = RecruitmentCampaignOrchestrator.run_registered_workflow_dispatched(
+        workflow_id
+    )
+    assert recovered is not None and recovered.status == "completed"
+
+
+def test_registered_workflow_manual_retry_limit_is_enforced(client: TestClient):
+    tenant = create_tenant(client)
+    campaign_id = create_campaign(client, tenant)
+    approve_campaign(client, tenant, campaign_id)
+    headers = tenant_headers(tenant.recruiter_headers, tenant.organization_id)
+    path = f"/api/v1/recruitment-campaigns/{campaign_id}/workflows"
+    created = client.post(path, headers=headers)
+    assert created.status_code == 202, created.text
+    workflow_id = created.json()["id"]
+    with SessionLocal.begin() as session:
+        run = session.get(RecruitmentCampaignExecutionRecord, workflow_id)
+        assert run is not None
+        run.status = "failed"
+        run.max_attempts = 12
+        run.failure_code = "retry_limit_exceeded"
+
+    response = client.post(f"{path}/{workflow_id}/retry", headers=headers)
+    assert response.status_code == 409
+    with SessionLocal() as session:
+        run = session.get(RecruitmentCampaignExecutionRecord, workflow_id)
+        assert run is not None
+        assert run.status == "failed"
+        assert run.max_attempts == 12
+
+
+def test_registered_workflow_permanent_handler_failure_is_terminal(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+):
+    tenant = create_tenant(client)
+    campaign_id = create_campaign(client, tenant)
+    approve_campaign(client, tenant, campaign_id)
+    headers = tenant_headers(tenant.recruiter_headers, tenant.organization_id)
+    created = client.post(
+        f"/api/v1/recruitment-campaigns/{campaign_id}/workflows",
+        headers=headers,
+    )
+    assert created.status_code == 202, created.text
+    workflow_id = created.json()["id"]
+    original = WORKFLOW_DEFINITIONS[READINESS_WORKFLOW]
+    handler_calls = 0
+
+    def permanent_failure(_campaign, _outputs):
+        nonlocal handler_calls
+        handler_calls += 1
+        raise ValueError("synthetic invalid workflow result")
+
+    monkeypatch.setitem(
+        WORKFLOW_DEFINITIONS,
+        READINESS_WORKFLOW,
+        (replace(original[0], handler=permanent_failure), *original[1:]),
+    )
+    failed = RecruitmentCampaignOrchestrator.run_registered_workflow_dispatched(
+        workflow_id
+    )
+    assert failed is not None
+    assert failed.status == "failed"
+    assert failed.available_at is None
+    assert failed.steps[0].status == "failed"
+    assert failed.steps[0].failure_code == "step_execution_failed"
+    assert failed.steps[0].output is None
+    with SessionLocal.begin() as session:
+        run = session.get(RecruitmentCampaignExecutionRecord, workflow_id)
+        assert run is not None
+        run.status = "running"
+        run.lease_token = "synthetic-expired-lease"
+        run.lease_expires_at = datetime.now(UTC) - timedelta(seconds=1)
+    resumed_inconsistent = (
+        RecruitmentCampaignOrchestrator.run_registered_workflow_dispatched(
+            workflow_id
+        )
+    )
+    assert resumed_inconsistent is not None
+    assert resumed_inconsistent.status == "failed"
+    assert handler_calls == 1
+    assert client.post(
+        f"/api/v1/recruitment-campaigns/{campaign_id}/workflows/{workflow_id}/retry",
+        headers=headers,
+    ).status_code == 200
+    with SessionLocal() as session:
+        completed_steps = session.execute(
+            select(RecruitmentCampaignExecutionStepRecord.step_key).where(
+                RecruitmentCampaignExecutionStepRecord.execution_id == workflow_id,
+                RecruitmentCampaignExecutionStepRecord.status == "completed",
+            )
+        ).scalars().all()
+    assert completed_steps == []
 
 
 def test_missing_artifacts_without_provider_need_attention_not_mock_content(

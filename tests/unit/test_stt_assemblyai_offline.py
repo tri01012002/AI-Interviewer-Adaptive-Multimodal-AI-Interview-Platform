@@ -126,7 +126,17 @@ async def test_happy_path_upload_create_poll_completed(mock_http):
         _upload_ok(),
         _transcript("queued"),
         _transcript("processing", text=None),
-        _transcript("completed", text="I scaled the service.", confidence=0.91),
+        _transcript(
+            "completed",
+            text="I scaled the service.",
+            confidence=0.91,
+            words=[
+                {"text": "I", "start": 0, "end": 90, "confidence": 0.99},
+                {"text": "scaled", "start": 100, "end": 420, "confidence": 0.96},
+                {"text": "the", "start": 430, "end": 510, "confidence": 0.92},
+                {"text": "service.", "start": 520, "end": 940, "confidence": 0.90},
+            ],
+        ),
     ]
     provider = await _provider_with_audio()
 
@@ -134,6 +144,12 @@ async def test_happy_path_upload_create_poll_completed(mock_http):
 
     assert [(event.text, event.is_final, event.confidence) for event in events] == [
         ("I scaled the service.", True, 0.91)
+    ]
+    assert [(segment.text, segment.start_ms, segment.end_ms) for segment in events[0].segments] == [
+        ("I", 0, 90),
+        ("scaled", 100, 420),
+        ("the", 430, 510),
+        ("service.", 520, 940),
     ]
     assert provider.sessions == {}
 
@@ -162,6 +178,31 @@ async def test_happy_path_upload_create_poll_completed(mock_http):
 
     # One poll interval slept before each poll; never faster than 1 poll/second.
     assert provider._clock.sleeps == [1.0, 1.0]
+
+
+async def test_invalid_word_timing_metadata_is_not_reported(mock_http):
+    mock_http["responses"] = [
+        _upload_ok(),
+        _transcript(
+            "completed",
+            text="A complete transcript.",
+            words=[
+                {"text": "A", "start": 0, "end": 100, "confidence": 0.9},
+                {"text": "broken", "start": 200, "end": 100},
+                {"text": "x" * 257, "start": 300, "end": 400},
+                {"text": "transcript.", "start": 500, "end": 900, "confidence": 4.0},
+            ],
+        ),
+    ]
+    provider = await _provider_with_audio()
+
+    events = await _final_events(provider)
+
+    assert events[0].text == "A complete transcript."
+    assert [(segment.text, segment.start_ms, segment.end_ms, segment.confidence) for segment in events[0].segments] == [
+        ("A", 0, 100, 0.9),
+        ("transcript.", 500, 900, None),
+    ]
 
 
 async def test_create_response_already_completed_skips_polling(mock_http):

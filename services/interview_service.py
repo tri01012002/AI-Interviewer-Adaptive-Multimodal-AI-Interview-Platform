@@ -13,6 +13,7 @@ from sqlalchemy.exc import IntegrityError
 from agents.interview_agent.graph import InterviewAgentCore
 from config import settings
 from evaluation.service import (
+    CriterionAssessmentStatus,
     DeterministicEvaluator,
     EvaluationContext,
     EvaluationService,
@@ -28,7 +29,9 @@ from infrastructure.redis_store import RedisClient, RedisStore
 from integrations.llm_providers.provider import LLMProviderError, provider_from_settings
 from rag.service import RAGQuestionService
 from services.database import (
+    AccessAuditRecord,
     CandidateRecord,
+    InterviewCriterionAssessmentRecord,
     InterviewRecord,
     InterviewScheduleRecord,
     RecruitmentApplicationRecord,
@@ -416,7 +419,248 @@ class InterviewService:
             )
             if interview is None:
                 return None
-            return self._state(interview)
+            state = self._state(interview)
+            if role == "recruiter":
+                criterion_assessments = session.execute(
+                    select(InterviewCriterionAssessmentRecord)
+                    .where(
+                        InterviewCriterionAssessmentRecord.interview_id
+                        == interview_id
+                    )
+                    .order_by(
+                        InterviewCriterionAssessmentRecord.created_at,
+                        InterviewCriterionAssessmentRecord.criterion_id,
+                    )
+                ).scalars()
+                state["criterion_assessments"] = [
+                    self._serialize_criterion_assessment(item)
+                    for item in criterion_assessments
+                ]
+                state["transcript_segments"] = [
+                    {
+                        "turn_id": turn.id,
+                        "question_id": turn.question_id,
+                        "segments": json.loads(turn.transcript_segments_json),
+                    }
+                    for turn in self.turns.list_for_interview(session, interview_id)
+                    if turn.transcript_segments_json
+                ]
+            return state
+
+    def override_criterion_assessment(
+        self,
+        interview_id: str,
+        assessment_id: str,
+        reviewed_status: str,
+        reason: str,
+        user_id: str | None,
+        role: str,
+        organization_id: str | None,
+    ) -> dict[str, Any]:
+        if role != "recruiter":
+            raise InterviewForbiddenError(
+                "Only an authorized recruiter may override an interview assessment"
+            )
+        if not organization_id or not user_id:
+            raise InterviewNotFoundError(interview_id)
+        normalized_reason = reason.strip()
+        if not normalized_reason:
+            raise ValueError("An override reason is required")
+        if reviewed_status not in {item.value for item in CriterionAssessmentStatus}:
+            raise ValueError("Unsupported recruiter assessment status")
+        with SessionLocal.begin() as session:
+            interview = self.interviews.get_authorized(
+                session, interview_id, user_id, role, organization_id
+            )
+            if interview is None:
+                raise InterviewNotFoundError(interview_id)
+            interview = session.execute(
+                select(InterviewRecord)
+                .where(
+                    InterviewRecord.id == interview_id,
+                    InterviewRecord.organization_id == organization_id,
+                )
+                .with_for_update()
+            ).scalar_one_or_none()
+            if interview is None:
+                raise InterviewNotFoundError(interview_id)
+            state = self._state(interview)
+            if state.get("personal_data_erased"):
+                raise InterviewConflictError(
+                    "Erased interview assessments cannot be overridden"
+                )
+            if interview.evaluation_status == "finalized":
+                raise InterviewConflictError(
+                    "Finalized interview evaluation cannot be re-evaluated"
+                )
+            turns = self.turns.list_for_interview(session, interview_id)
+            if state.get("status") != "completed" or any(
+                turn.status != TurnStatus.COMPLETED for turn in turns
+            ):
+                raise InterviewConflictError(
+                    "Interview assessment review is available only after completion"
+                )
+            assessment = session.execute(
+                select(InterviewCriterionAssessmentRecord)
+                .where(
+                    InterviewCriterionAssessmentRecord.id == assessment_id,
+                    InterviewCriterionAssessmentRecord.interview_id == interview_id,
+                )
+                .with_for_update()
+            ).scalar_one_or_none()
+            if assessment is None:
+                raise InterviewNotFoundError(assessment_id)
+            assessment.reviewed_status = reviewed_status
+            assessment.review_reason = normalized_reason
+            assessment.reviewed_by_user_id = user_id
+            assessment.reviewed_at = datetime.now(UTC)
+            session.add(
+                AccessAuditRecord(
+                    actor_user_id=user_id,
+                    organization_id=organization_id,
+                    requested_organization_id=organization_id,
+                    action="interview_criterion_assessment_overridden",
+                    resource_type="interview_criterion_assessment",
+                    resource_id=assessment.id,
+                    outcome="allowed",
+                )
+            )
+            return self._serialize_criterion_assessment(assessment)
+
+    def finalize_evaluation(
+        self,
+        interview_id: str,
+        reason: str,
+        user_id: str | None,
+        role: str,
+        organization_id: str | None,
+    ) -> dict[str, Any]:
+        if role not in {"recruiter", "org_admin", "platform_admin"}:
+            raise InterviewForbiddenError(
+                "Only an authorized recruiter may finalize interview evaluation"
+            )
+        if not organization_id or not user_id:
+            raise InterviewNotFoundError(interview_id)
+        normalized_reason = reason.strip()
+        if not normalized_reason:
+            raise ValueError("A finalization reason is required")
+        now = datetime.now(UTC)
+        with SessionLocal.begin() as session:
+            interview = session.execute(
+                select(InterviewRecord)
+                .where(
+                    InterviewRecord.id == interview_id,
+                    InterviewRecord.organization_id == organization_id,
+                )
+                .with_for_update()
+            ).scalar_one_or_none()
+            if interview is None:
+                raise InterviewNotFoundError(interview_id)
+            if not self.interviews.get_authorized(
+                session, interview_id, user_id, role, organization_id
+            ):
+                raise InterviewForbiddenError(
+                    "Evaluation finalization is outside the authorized tenant"
+                )
+            state = self._state(interview)
+            if state.get("personal_data_erased"):
+                raise InterviewConflictError(
+                    "Erased interview evaluation cannot be finalized"
+                )
+            if interview.evaluation_status == "finalized":
+                return self._state(interview)
+            if interview.evaluation_status == "stale":
+                raise InterviewConflictError(
+                    "Stale interview evaluation cannot be finalized"
+                )
+            if state.get("status") != "completed":
+                raise InterviewConflictError(
+                    "Interview must be completed before evaluation is finalized"
+                )
+            turns = self.turns.list_for_interview(session, interview_id)
+            if not turns or any(turn.status != TurnStatus.COMPLETED for turn in turns):
+                raise InterviewConflictError(
+                    "All interview turns must be completed before evaluation is finalized"
+                )
+            assessments = session.execute(
+                select(InterviewCriterionAssessmentRecord).where(
+                    InterviewCriterionAssessmentRecord.interview_id
+                    == interview_id
+                )
+            ).scalars().all()
+            if not assessments:
+                raise InterviewConflictError(
+                    "Evaluation evidence is required before finalization"
+                )
+            incomplete = [
+                assessment.id
+                for assessment in assessments
+                if assessment.reviewed_status is None
+            ]
+            if incomplete:
+                raise InterviewConflictError(
+                    "Every criterion assessment must be reviewed before finalization"
+                )
+            interview.evaluation_status = "finalized"
+            interview.evaluation_finalized_by_user_id = user_id
+            interview.evaluation_finalized_at = now
+            interview.evaluation_finalization_reason = normalized_reason
+            state = self._state(interview)
+            state["evaluation_status"] = "finalized"
+            state["evaluation_finalized_by_user_id"] = user_id
+            state["evaluation_finalized_at"] = now.isoformat()
+            state["evaluation_finalization_reason"] = normalized_reason
+            interview.state_json = json.dumps(state)
+            session.add(
+                AccessAuditRecord(
+                    actor_user_id=user_id,
+                    organization_id=organization_id,
+                    requested_organization_id=organization_id,
+                    action="interview_evaluation_finalized",
+                    resource_type="interview",
+                    resource_id=interview.id,
+                    outcome="allowed",
+                )
+            )
+            return state
+
+    @staticmethod
+    def _serialize_criterion_assessment(
+        assessment: InterviewCriterionAssessmentRecord,
+    ) -> dict[str, Any]:
+        return {
+            "assessment_id": assessment.id,
+            "turn_id": assessment.turn_id,
+            "question_id": assessment.question_id,
+            "criterion_id": assessment.criterion_id,
+            "criterion_name": assessment.criterion_name,
+            "assessment_status": assessment.assessment_status,
+            "evidence": json.loads(assessment.evidence_json),
+            "explanation": assessment.explanation,
+            "evidence_verification_status": (
+                assessment.evidence_verification_status
+            ),
+            "limitations": json.loads(assessment.limitations_json),
+            "confidence": assessment.confidence,
+            "evaluator": {
+                "type": assessment.evaluator_type,
+                "version": assessment.evaluator_version,
+            },
+            "recruiter_override": (
+                None
+                if assessment.reviewed_status is None
+                else {
+                    "status": assessment.reviewed_status,
+                    "reason": assessment.review_reason,
+                    "reviewed_by_user_id": assessment.reviewed_by_user_id,
+                    "reviewed_at": (
+                        None
+                        if assessment.reviewed_at is None
+                        else assessment.reviewed_at.isoformat()
+                    ),
+                }
+            ),
+        }
 
     def list_interviews(
         self,
@@ -440,6 +684,7 @@ class InterviewService:
         user_id: str | None = None,
         role: str = "candidate",
         organization_id: str | None = None,
+        transcript_segments: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         if role in {"recruiter", "org_admin", "platform_admin"}:
             raise InterviewForbiddenError("This organization membership has read-only interview access")
@@ -450,7 +695,13 @@ class InterviewService:
         )
         try:
             replay = self._prepare_turn(
-                interview_id, answer, turn_id, user_id, role, organization_id
+                interview_id,
+                answer,
+                turn_id,
+                user_id,
+                role,
+                organization_id,
+                transcript_segments,
             )
             if replay is not None:
                 return replay
@@ -504,6 +755,7 @@ class InterviewService:
         user_id: str | None,
         role: str,
         organization_id: str,
+        transcript_segments: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
         try:
             with SessionLocal.begin() as session:
@@ -520,7 +772,13 @@ class InterviewService:
                     state = self._state(interview)
                     if state.get("status") == "completed":
                         raise InterviewConflictError("Interview has already been completed")
-                    self.turns.create_processing(session, interview_id, turn_id, answer)
+                    self.turns.create_processing(
+                        session,
+                        interview_id,
+                        turn_id,
+                        answer,
+                        transcript_segments,
+                    )
         except IntegrityError as exc:
             with SessionLocal() as session:
                 interview = self.interviews.get_authorized(
@@ -604,13 +862,6 @@ class InterviewService:
                 )
                 evaluation_context = EvaluationContext(
                     position=str(state.get("position", "")),
-                    prior_answers=[
-                        str(item.get("answer", ""))
-                        for item in state.get("history", [])[-5:]
-                        if item.get("answer")
-                    ],
-                    competency_state=state.get("skills", {}),
-                    identified_gaps=state.get("identified_gaps", []),
                 )
                 try:
                     result = self.evaluator.evaluate_result(

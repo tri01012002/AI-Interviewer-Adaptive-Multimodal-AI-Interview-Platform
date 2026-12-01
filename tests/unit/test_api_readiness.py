@@ -1,8 +1,13 @@
 import asyncio
 import json
+import logging
 
 from apps.api import main
 from config import settings
+
+
+def test_uvicorn_access_logs_are_disabled_to_protect_websocket_tokens():
+    assert logging.getLogger("uvicorn.access").disabled
 
 
 def test_readiness_reports_unavailable_dependencies_with_http_503(monkeypatch):
@@ -90,6 +95,28 @@ def test_readiness_reports_database_query_failure(monkeypatch):
     assert json.loads(response.body) == {
         "ready": False,
         "checks": {"database": False, "redis": True},
+    }
+
+
+def test_campaign_worker_readiness_does_not_expose_worker_details(monkeypatch):
+    from services import recruitment_campaign_worker
+
+    monkeypatch.setattr(
+        recruitment_campaign_worker,
+        "worker_status",
+        lambda: {
+            "ready": False,
+            "last_error": "sensitive internal error",
+            "execution_counts": {"pending": 2},
+        },
+    )
+
+    response = asyncio.run(main.health_worker_ready())
+
+    assert response.status_code == 503
+    assert json.loads(response.body) == {
+        "ready": False,
+        "checks": {"campaign_worker": False},
     }
 
 

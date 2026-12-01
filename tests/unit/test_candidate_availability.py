@@ -6,13 +6,17 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from apps.api.main import app
 from config import settings
 from services.candidate_application_service import CandidateApplicationService
-from services.candidate_availability_service import CandidateAvailabilityService
+from services.candidate_availability_service import (
+    AvailabilityWindow,
+    CandidateAvailabilityService,
+)
 from services.database import (
     AccessAuditRecord,
     CandidateAvailabilityEventRecord,
@@ -368,3 +372,65 @@ def test_availability_request_is_cancelled_when_campaign_loses_approval(
     with SessionLocal() as session:
         request = session.get(CandidateAvailabilityRequestRecord, request_id)
         assert request is not None and request.status == "cancelled"
+
+
+def test_dst_gap_is_rejected_and_explicit_ambiguous_offsets_are_preserved():
+    zone = ZoneInfo("America/New_York")
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    fall_now = datetime(2026, 9, 1, tzinfo=UTC)
+    with pytest.raises(HTTPException) as nonexistent:
+        CandidateAvailabilityService._normalize_window(
+            AvailabilityWindow(
+                start=datetime.fromisoformat("2026-03-08T02:30:00-05:00"),
+                end=datetime.fromisoformat("2026-03-08T03:00:00-04:00"),
+            ),
+            zone,
+            timedelta(minutes=30),
+            now=now,
+        )
+    assert nonexistent.value.status_code == 422
+
+    with pytest.raises(HTTPException) as unresolved:
+        CandidateAvailabilityService._normalize_window(
+            AvailabilityWindow(
+                start=datetime(2026, 11, 1, 1, 15),
+                end=datetime(2026, 11, 1, 1, 45),
+            ),
+            zone,
+            timedelta(minutes=30),
+            now=fall_now,
+        )
+    assert unresolved.value.status_code == 422
+
+    daylight_time = CandidateAvailabilityService._normalize_window(
+        AvailabilityWindow(
+            start=datetime.fromisoformat("2026-11-01T01:15:00-04:00"),
+            end=datetime.fromisoformat("2026-11-01T01:45:00-04:00"),
+        ),
+        zone,
+        timedelta(minutes=30),
+        now=fall_now,
+    )
+    standard_time = CandidateAvailabilityService._normalize_window(
+        AvailabilityWindow(
+            start=datetime.fromisoformat("2026-11-01T01:15:00-05:00"),
+            end=datetime.fromisoformat("2026-11-01T01:45:00-05:00"),
+        ),
+        zone,
+        timedelta(minutes=30),
+        now=fall_now,
+    )
+    assert daylight_time[0] != standard_time[0]
+    assert daylight_time[2]["start"].endswith("+00:00")
+    assert standard_time[2]["start"].endswith("+00:00")
+
+    across_fallback = CandidateAvailabilityService._normalize_window(
+        AvailabilityWindow(
+            start=datetime.fromisoformat("2026-11-01T01:30:00-04:00"),
+            end=datetime.fromisoformat("2026-11-01T01:00:00-05:00"),
+        ),
+        zone,
+        timedelta(minutes=30),
+        now=fall_now,
+    )
+    assert across_fallback[1] - across_fallback[0] == timedelta(minutes=30)

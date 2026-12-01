@@ -319,8 +319,16 @@ def test_interview_turn_persists_only_own_tenant_and_global_source_ids(client: T
     own, other = f"a-trace-{suffix}", f"b-trace-{suffix}"
     SQLAlchemyVectorStore().upsert(
         [
-            _org_chunk(own, tenant_a.organization_id, text=f"{token} rollout latency guidance"),
-            _org_chunk(other, tenant_b.organization_id, text=f"{token} rollout latency guidance"),
+            _org_chunk(
+                own,
+                tenant_a.organization_id,
+                text="Synthetic Engineer projects and problems relevant to this role",
+            ),
+            _org_chunk(
+                other,
+                tenant_b.organization_id,
+                text="Synthetic Engineer projects and problems relevant to this role",
+            ),
         ],
         None,
     )

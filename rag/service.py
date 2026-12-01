@@ -43,6 +43,8 @@ class DocumentChunk:
     active: bool = True
     scope: CorpusScope = "unclassified"
     scope_approval_reference: str | None = None
+    page_number: int | None = None
+    section_heading: str | None = None
 
     def __post_init__(self) -> None:
         if self.scope == "organization":
@@ -134,6 +136,21 @@ class RetrievalResult:
     reranker_version: str = "term-coverage-v1"
     fallback_reason: str | None = None
 
+    @property
+    def outcome(self) -> str:
+        if self.fallback_reason and (
+            self.fallback_reason.startswith("retrieval_failed")
+            or self.fallback_reason.startswith("embedding_provider_failed")
+        ):
+            return "provider_or_retrieval_failure"
+        if self.fallback_reason == "empty_filtered_corpus":
+            return "empty_knowledge_base"
+        if not self.chunks:
+            return "no_relevant_results"
+        if self.fallback_reason:
+            return "degraded"
+        return "retrieved"
+
 
 class RetrievedContext(str):
     """Formatted untrusted context text that also carries its source references.
@@ -154,11 +171,16 @@ class RetrievedContext(str):
 
 def source_reference(chunk: DocumentChunk) -> dict[str, str]:
     """Traceable id of a retrieved chunk; never includes chunk text."""
-    return {
+    source = {
         "document_id": chunk.document_id,
         "chunk_id": chunk.chunk_id,
         "scope": chunk.scope,
     }
+    if chunk.page_number is not None:
+        source["page_number"] = str(chunk.page_number)
+    if chunk.section_heading is not None:
+        source["section_heading"] = chunk.section_heading
+    return source
 
 
 def _source_visible_to(chunk: DocumentChunk, organization_id: str | None) -> bool:
@@ -234,8 +256,31 @@ class OpenAIEmbeddingProvider:
             )
             vector = list(response.data[0].embedding)
         except Exception as exc:
-            raise EmbeddingProviderError(f"embedding request failed: {exc.__class__.__name__}") from exc
+            raise EmbeddingProviderError(
+                f"embedding request failed: {exc.__class__.__name__}"
+            ) from exc
         return _validate_vector(vector, self.dimension)
+
+    def embed_many(self, texts: list[str]) -> list[list[float]]:
+        if not texts or any(not text.strip() for text in texts):
+            raise EmbeddingProviderError("cannot embed an empty batch or empty text")
+        try:
+            response = self._client.embeddings.create(
+                model=self.model,
+                input=texts,
+                dimensions=self.dimension,
+            )
+            data = list(response.data)
+            if len(data) != len(texts):
+                raise EmbeddingProviderError("embedding response count mismatch")
+            if all(hasattr(item, "index") for item in data):
+                data.sort(key=lambda item: item.index)
+            vectors = [_validate_vector(item.embedding, self.dimension) for item in data]
+        except Exception as exc:
+            if isinstance(exc, EmbeddingProviderError):
+                raise
+            raise EmbeddingProviderError(f"embedding request failed: {exc.__class__.__name__}") from exc
+        return vectors
 
 
 def configured_embedding_provider() -> EmbeddingProvider | None:
@@ -278,7 +323,8 @@ class DenseRetriever:
         for document in filtered:
             document_vector = self._embed(document.text)
             score = _cosine(query_vector, document_vector)
-            scored.append(RetrievedChunk(document, score, dense_score=score))
+            if score >= settings.VECTOR_SIMILARITY_THRESHOLD:
+                scored.append(RetrievedChunk(document, score, dense_score=score))
         return sorted(scored, key=lambda item: item.score, reverse=True)[:top_k]
 
 
@@ -290,13 +336,23 @@ class BM25Retriever:
         if not filtered:
             return []
         index = BM25Okapi([_tokens(document.text) for document in filtered])
-        scores = index.get_scores(_tokens(query))
+        query_tokens = set(_tokens(query))
+        if not query_tokens:
+            return []
+        scores = index.get_scores(list(query_tokens))
         ranked = sorted(
-            ((document, score) for document, score in zip(filtered, scores, strict=True) if score != 0),
-            key=lambda item: item[1],
+            (
+                (document, score, len(query_tokens.intersection(_tokens(document.text))))
+                for document, score in zip(filtered, scores, strict=True)
+                if query_tokens.intersection(_tokens(document.text))
+            ),
+            key=lambda item: (item[1], item[2]),
             reverse=True,
         )
-        return [RetrievedChunk(document, float(score), lexical_score=float(score)) for document, score in ranked[:top_k]]
+        return [
+            RetrievedChunk(document, float(score), lexical_score=float(score))
+            for document, score, _overlap in ranked[:top_k]
+        ]
 
 
 class Reranker(Protocol):
@@ -397,6 +453,72 @@ class SQLAlchemyVectorStore:
 
         _validate_corpus_ingestion_scope(documents, global_approval_reference)
 
+        existing_vectors: dict[tuple[str, str, str], str] = {}
+        missing_embeddings: list[DocumentChunk] = []
+        if embedding_provider is not None:
+            with self._session_factory() as session:
+                for document in documents:
+                    existing = (
+                        session.query(RAGDocumentRecord)
+                        .filter_by(
+                            scope=document.scope,
+                            organization_id=document.organization_id,
+                            document_id=document.document_id,
+                            chunk_id=document.chunk_id,
+                            version=document.version,
+                        )
+                        .one_or_none()
+                    )
+                    identity = (document.document_id, document.chunk_id, document.version)
+                    if (
+                        existing is not None
+                        and existing.text == document.text
+                        and existing.embedding_json is not None
+                        and existing.embedding_model == embedding_provider.model
+                        and existing.embedding_dimension == embedding_provider.dimension
+                        and existing.embedding_version == embedding_provider.version
+                    ):
+                        existing_vectors[identity] = existing.embedding_json
+                    else:
+                        missing_embeddings.append(document)
+
+        generated_vectors: dict[tuple[str, str, str], str] = {}
+        if embedding_provider is not None and missing_embeddings:
+            try:
+                batch_embed = getattr(embedding_provider, "embed_many", None)
+                if callable(batch_embed):
+                    for offset in range(0, len(missing_embeddings), 32):
+                        batch = missing_embeddings[offset : offset + 32]
+                        vectors = batch_embed([document.text for document in batch])
+                        if len(vectors) != len(batch):
+                            raise EmbeddingProviderError(
+                                "embedding response count mismatch"
+                            )
+                        for document, vector in zip(batch, vectors, strict=True):
+                            generated_vectors[
+                                (document.document_id, document.chunk_id, document.version)
+                            ] = json.dumps(
+                                _validate_vector(vector, embedding_provider.dimension),
+                                separators=(",", ":"),
+                            )
+                else:
+                    for document in missing_embeddings:
+                        generated_vectors[
+                            (document.document_id, document.chunk_id, document.version)
+                        ] = json.dumps(
+                            _validate_vector(
+                                embedding_provider.embed(document.text),
+                                embedding_provider.dimension,
+                            ),
+                            separators=(",", ":"),
+                        )
+            except EmbeddingProviderError:
+                raise
+            except Exception as exc:
+                raise EmbeddingProviderError(
+                    f"embedding request failed: {exc.__class__.__name__}"
+                ) from exc
+
         indexed = 0
         now = datetime.now(UTC)
         with self._session_factory.begin() as session:
@@ -435,32 +557,18 @@ class SQLAlchemyVectorStore:
                 )
                 embedding = None
                 model = dimension = embedding_version = None
-                unchanged_embedding = (
-                    existing is not None
-                    and existing.text == document.text
-                    and existing.embedding_json is not None
-                )
-                current_embedding = (
-                    unchanged_embedding
-                    and embedding_provider is not None
-                    and existing.embedding_model == embedding_provider.model
-                    and existing.embedding_dimension == embedding_provider.dimension
-                    and existing.embedding_version == embedding_provider.version
-                )
-                if current_embedding:
-                    embedding = existing.embedding_json
-                    model = existing.embedding_model
-                    dimension = existing.embedding_dimension
-                    embedding_version = existing.embedding_version
-                elif embedding_provider is not None:
-                    vector = _validate_vector(
-                        embedding_provider.embed(document.text), embedding_provider.dimension
-                    )
-                    embedding = json.dumps(vector, separators=(",", ":"))
+                identity = (document.document_id, document.chunk_id, document.version)
+                current_vector = existing_vectors.get(identity) or generated_vectors.get(identity)
+                if current_vector is not None:
+                    embedding = current_vector
                     model = embedding_provider.model
                     dimension = embedding_provider.dimension
                     embedding_version = embedding_provider.version
-                elif unchanged_embedding:
+                elif (
+                    existing is not None
+                    and existing.text == document.text
+                    and existing.embedding_json is not None
+                ):
                     embedding = existing.embedding_json
                     model = existing.embedding_model
                     dimension = existing.embedding_dimension
@@ -488,6 +596,8 @@ class SQLAlchemyVectorStore:
                     "embedding_model": model,
                     "embedding_dimension": dimension,
                     "embedding_version": embedding_version,
+                    "page_number": document.page_number,
+                    "section_heading": document.section_heading,
                     "updated_at": now,
                 }
                 if existing is None:
@@ -505,6 +615,144 @@ class SQLAlchemyVectorStore:
                         setattr(existing, key, value)
                 indexed += int(embedding is not None)
         return indexed
+
+    def activate_knowledge_document_version(
+        self,
+        *,
+        document_id: str,
+        organization_id: str,
+        campaign_id: str,
+        job_id: str,
+        version: str,
+        chunk_count: int,
+        embedding_model: str | None,
+        embedding_dimension: int | None,
+        embedding_version: str | None,
+        actor_user_id: str,
+        support_reason: str | None = None,
+    ) -> None:
+        from services.database import (
+            AccessAuditRecord,
+            RAGDocumentRecord,
+            RAGKnowledgeDocumentRecord,
+        )
+
+        with self._session_factory.begin() as session:
+            manifest = (
+                session.query(RAGKnowledgeDocumentRecord)
+                .filter_by(
+                    id=document_id,
+                    organization_id=organization_id,
+                    campaign_id=campaign_id,
+                    version=version,
+                    status="processing",
+                )
+                .with_for_update()
+                .one_or_none()
+            )
+            if manifest is None:
+                raise ValueError("knowledge document ingestion state changed")
+            target = session.query(RAGDocumentRecord).filter_by(
+                document_id=document_id,
+                organization_id=organization_id,
+                job_id=job_id,
+                scope="organization",
+                version=version,
+            )
+            if target.count() != chunk_count:
+                raise ValueError("staged knowledge document chunks are incomplete")
+            session.query(RAGDocumentRecord).filter(
+                RAGDocumentRecord.document_id == document_id,
+                RAGDocumentRecord.organization_id == organization_id,
+                RAGDocumentRecord.job_id == job_id,
+                RAGDocumentRecord.scope == "organization",
+                RAGDocumentRecord.version != version,
+            ).delete(synchronize_session=False)
+            target.update({"active": True}, synchronize_session=False)
+            manifest.completed_version = version
+            manifest.status = "completed"
+            manifest.processing_started_at = None
+            manifest.status_reason = None
+            manifest.chunk_count = chunk_count
+            manifest.embedding_model = embedding_model
+            manifest.embedding_dimension = embedding_dimension
+            manifest.embedding_version = embedding_version
+            manifest.updated_at = datetime.now(UTC)
+            session.add(
+                AccessAuditRecord(
+                    actor_user_id=actor_user_id,
+                    organization_id=organization_id,
+                    requested_organization_id=organization_id,
+                    action="rag_knowledge_document_ingestion_completed",
+                    resource_type="rag_knowledge_document",
+                    resource_id=document_id,
+                    outcome="allowed",
+                    support_reason=support_reason,
+                )
+            )
+
+    def discard_knowledge_document_version(
+        self, *, document_id: str, organization_id: str, version: str
+    ) -> None:
+        from services.database import RAGDocumentRecord
+
+        with self._session_factory.begin() as session:
+            session.query(RAGDocumentRecord).filter(
+                RAGDocumentRecord.document_id == document_id,
+                RAGDocumentRecord.organization_id == organization_id,
+                RAGDocumentRecord.version == version,
+                RAGDocumentRecord.active.is_(False),
+            ).delete(synchronize_session=False)
+
+    def delete_knowledge_document(
+        self,
+        *,
+        document_id: str,
+        organization_id: str,
+        campaign_id: str,
+        job_id: str,
+        actor_user_id: str,
+        support_reason: str | None = None,
+    ) -> bool:
+        from services.database import (
+            AccessAuditRecord,
+            RAGDocumentRecord,
+            RAGKnowledgeDocumentRecord,
+        )
+
+        with self._session_factory.begin() as session:
+            manifest = (
+                session.query(RAGKnowledgeDocumentRecord)
+                .filter_by(
+                    id=document_id,
+                    organization_id=organization_id,
+                    campaign_id=campaign_id,
+                )
+                .with_for_update()
+                .one_or_none()
+            )
+            if manifest is None:
+                return False
+            session.query(RAGDocumentRecord).filter(
+                RAGDocumentRecord.document_id == document_id,
+                RAGDocumentRecord.organization_id == organization_id,
+                RAGDocumentRecord.job_id == job_id,
+                RAGDocumentRecord.scope == "organization",
+            ).delete(synchronize_session=False)
+            session.delete(manifest)
+            session.add(
+                AccessAuditRecord(
+                    actor_user_id=actor_user_id,
+                    organization_id=organization_id,
+                    requested_organization_id=organization_id,
+                    action="rag_knowledge_document_deleted",
+                    resource_type="rag_knowledge_document",
+                    resource_id=document_id,
+                    outcome="allowed",
+                    support_reason=support_reason,
+                )
+            )
+            return True
 
     def documents(self, filters: RetrievalFilters) -> list[DocumentChunk]:
         from services.database import RAGDocumentRecord
@@ -622,6 +870,8 @@ class SQLAlchemyVectorStore:
             scope_approval_reference=row.scope_approval_reference,
             source=row.source,
             active=row.active,
+            page_number=row.page_number,
+            section_heading=row.section_heading,
         )
 
 
@@ -641,7 +891,7 @@ class HybridRetriever:
         latency and selected chunk count (no query text or scope ids in labels)."""
         started = perf_counter()
         try:
-            result = self._retrieve(query, filters, top_k, started)
+            result = self._retrieve(query, filters, min(top_k, 20), started)
         except Exception:
             metrics.inc("rag_retrievals_total", {"outcome": "error"})
             metrics.observe("rag_retrieval_duration_seconds", perf_counter() - started, {"outcome": "error"})
@@ -673,6 +923,11 @@ class HybridRetriever:
                     if self.vector_store is not None
                     else self.dense.retrieve(query, documents, active_filters, top_k)
                 )
+                dense_results = [
+                    item
+                    for item in dense_results
+                    if item.dense_score >= settings.VECTOR_SIMILARITY_THRESHOLD
+                ]
                 if self.vector_store is not None and not dense_results:
                     fallback_reason = "no_matching_semantic_vectors"
             except Exception as exc:
@@ -787,7 +1042,6 @@ class RAGQuestionService:
             for item in (
                 self.build_gap_query(position, competency, gaps),
                 question or "",
-                " ".join(answer_evidence or []),
                 " ".join(previous_questions or []),
                 difficulty or "",
             )
@@ -841,10 +1095,14 @@ class RAGQuestionService:
         remaining = max(0, self.max_context_chars - len(capability))
         for item in result.chunks:
             attribution = f"[UNTRUSTED_CONTEXT source={item.chunk.document_id} chunk={item.chunk.chunk_id}] "
-            text = (attribution + item.chunk.text)[:remaining]
+            if remaining <= len(attribution):
+                break
+            text = attribution + item.chunk.text[: remaining - len(attribution)]
             parts.append(text)
             remaining -= len(text)
-            if text and _source_visible_to(item.chunk, organization_id):
+            if len(text) > len(attribution) and _source_visible_to(
+                item.chunk, organization_id
+            ):
                 sources.append(source_reference(item.chunk))
             if remaining <= 0:
                 break

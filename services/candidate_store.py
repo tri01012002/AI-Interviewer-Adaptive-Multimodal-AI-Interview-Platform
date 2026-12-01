@@ -62,6 +62,10 @@ class CandidateStore:
                     OrganizationMembershipRecord.role == "recruiter",
                     OrganizationMembershipRecord.status == "active",
                 )
+                .where(
+                    CandidateRecord.email
+                    != ("erased-" + CandidateRecord.id + "@erased.invalid")
+                )
             )
         elif role == "candidate":
             query = (
@@ -75,6 +79,10 @@ class CandidateStore:
                     CandidateRecord.user_id == actor_user_id,
                     OrganizationMembershipRecord.role == "candidate",
                     OrganizationMembershipRecord.status == "active",
+                )
+                .where(
+                    CandidateRecord.email
+                    != ("erased-" + CandidateRecord.id + "@erased.invalid")
                 )
             )
         else:
@@ -114,7 +122,8 @@ class CandidateStore:
             return None
         with SessionLocal.begin() as session:
             candidate = cls._authorized(
-                session, candidate_id, actor_user_id, role, organization_id
+                session, candidate_id, actor_user_id, role, organization_id,
+                for_update=True,
             )
             if candidate is None:
                 return None
@@ -144,6 +153,8 @@ class CandidateStore:
         actor_user_id: str,
         role: str,
         organization_id: str,
+        *,
+        for_update: bool = False,
     ):
         query = (
             select(CandidateRecord)
@@ -172,6 +183,10 @@ class CandidateStore:
                     OrganizationMembershipRecord.role == "recruiter",
                     OrganizationMembershipRecord.status == "active",
                 )
+                .where(
+                    CandidateRecord.email
+                    != ("erased-" + CandidateRecord.id + "@erased.invalid")
+                )
             )
         elif role == "candidate":
             query = (
@@ -186,9 +201,15 @@ class CandidateStore:
                     OrganizationMembershipRecord.role == "candidate",
                     OrganizationMembershipRecord.status == "active",
                 )
+                .where(
+                    CandidateRecord.email
+                    != ("erased-" + CandidateRecord.id + "@erased.invalid")
+                )
             )
         else:
             return None
+        if for_update:
+            query = query.with_for_update()
         return session.execute(query).scalar_one_or_none()
 
     @staticmethod

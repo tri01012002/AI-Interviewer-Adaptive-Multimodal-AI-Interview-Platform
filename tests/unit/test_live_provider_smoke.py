@@ -52,7 +52,7 @@ def test_live_llm_returns_a_valid_structured_evaluation(monkeypatch):
     latency_ms = round((perf_counter() - started) * 1000, 2)
 
     assert result.assessment.evaluator_type == "llm"
-    assert 0 <= result.assessment.score <= 5
+    assert result.assessment.score is None
     assert all(item.text in answer for item in result.evidence)
     assert 0.0 <= result.assessment.confidence <= 1.0
     assert result.assessment.next_action.value in {
@@ -138,7 +138,7 @@ def test_live_synthetic_evaluation_quality_cases(monkeypatch):
         )
         elapsed_ms = round((perf_counter() - started) * 1000, 2)
         assert result.assessment.evaluator_type == "llm"
-        assert 0 <= result.assessment.score <= 5
+        assert result.assessment.score is None
         assert 0.0 <= result.assessment.confidence <= 1.0
         assert all(item.text in answer for item in result.evidence)
         actual.append(

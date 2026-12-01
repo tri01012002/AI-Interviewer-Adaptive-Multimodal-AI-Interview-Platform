@@ -15,6 +15,7 @@ Erased (deleted or overwritten with a fixed placeholder):
   other organizations);
 - candidate invitation name and email;
 - extracted CV text, parsed CV output and the CV content hash;
+- CV-derived screening input fingerprints;
 - screening evidence quotes, explanations, uncertainty notes and review notes;
 - application failure messages;
 - communication recipient, subject, body and template snapshot;
@@ -63,9 +64,12 @@ from services.database import (
     CandidateRecord,
     CandidateScreeningRecord,
     InterviewAssessmentRecord,
+    InterviewCriterionAssessmentRecord,
     InterviewEvidenceRecord,
     InterviewQuestionRecord,
     InterviewRecord,
+    InterviewScheduleEventRecord,
+    InterviewScheduleNotificationOutboxRecord,
     InterviewScheduleRecord,
     InterviewTurnRecord,
     OrganizationMembershipRecord,
@@ -119,6 +123,7 @@ _CANCELLABLE_COMMUNICATION_STATUSES = (
     "draft",
     "awaiting_approval",
     "approved",
+    "rejected",
     "retryable_failure",
 )
 _OPEN_AVAILABILITY_STATUSES = ("pending_response", "responded", "reviewed")
@@ -479,16 +484,29 @@ class CandidateDataDeletionService:
             document.extracted_text = None
             document.parsed_output_json = None
             document.sha256 = ERASED_SHA256
+            document.ocr_provider_name = None
+            document.ocr_provider_version = None
+            document.ocr_confidence = None
+            document.ocr_status = "suppressed_erased"
+            document.is_active = False
         counts["cv_documents"] = len(documents)
 
-        screening_ids = list(
+        screenings = list(
             session.execute(
-                select(CandidateScreeningRecord.id).where(
+                select(CandidateScreeningRecord).where(
                     CandidateScreeningRecord.organization_id == organization_id,
                     CandidateScreeningRecord.application_id.in_(application_ids),
                 )
             ).scalars()
         )
+        screening_ids = [screening.id for screening in screenings]
+        for screening in screenings:
+            snapshot = json.loads(screening.rubric_snapshot_json)
+            if isinstance(snapshot, dict):
+                snapshot.pop("input_fingerprint", None)
+                screening.rubric_snapshot_json = json.dumps(
+                    snapshot, ensure_ascii=False, sort_keys=True
+                )
         if screening_ids:
             counts["screening_assessments"] = session.execute(
                 update(CandidateCriterionAssessmentRecord)
@@ -516,6 +534,12 @@ class CandidateDataDeletionService:
             communication.subject = ERASED_TEXT
             communication.body = ERASED_TEXT
             communication.template_snapshot_json = "{}"
+            communication.approved_subject = None
+            communication.approved_body = None
+            communication.approved_snapshot_json = None
+            communication.rejection_reason = None
+            communication.candidate_response_note = None
+            communication.candidate_response_status = None
             if communication.status in _CANCELLABLE_COMMUNICATION_STATUSES:
                 communication.status = "cancelled"
                 communication.lease_token = None
@@ -555,6 +579,46 @@ class CandidateDataDeletionService:
             )
             .values(reason=ERASED_TEXT)
         ).rowcount
+        schedules = list(
+            session.execute(
+                select(InterviewScheduleRecord).where(
+                    InterviewScheduleRecord.organization_id == organization_id,
+                    InterviewScheduleRecord.candidate_id == applications[0].candidate_id,
+                )
+            ).scalars()
+        )
+        for schedule in schedules:
+            if schedule.cancellation_reason is not None:
+                schedule.cancellation_reason = ERASED_TEXT
+        schedule_ids = [schedule.id for schedule in schedules]
+        if schedule_ids:
+            events = session.execute(
+                select(InterviewScheduleEventRecord).where(
+                    InterviewScheduleEventRecord.organization_id == organization_id,
+                    InterviewScheduleEventRecord.schedule_id.in_(schedule_ids),
+                )
+            ).scalars()
+            for event in events:
+                try:
+                    details = json.loads(event.details_json)
+                except (TypeError, ValueError):
+                    details = {}
+                if isinstance(details, dict) and "reason" in details:
+                    details["reason"] = ERASED_TEXT
+                    event.details_json = json.dumps(
+                        details, sort_keys=True, separators=(",", ":")
+                    )
+            session.execute(
+                update(InterviewScheduleNotificationOutboxRecord)
+                .where(
+                    InterviewScheduleNotificationOutboxRecord.organization_id
+                    == organization_id,
+                    InterviewScheduleNotificationOutboxRecord.schedule_id.in_(
+                        schedule_ids
+                    ),
+                )
+                .values(status="suppressed_erased", payload_json="{}")
+            )
         return [document.storage_key for document in documents]
 
     @staticmethod
@@ -593,6 +657,14 @@ class CandidateDataDeletionService:
             )
             .values(candidate_answer=ERASED_TEXT)
         ).rowcount
+        counts["interview_transcript_segments"] = session.execute(
+            update(InterviewTurnRecord)
+            .where(
+                InterviewTurnRecord.interview_id.in_(interview_ids),
+                InterviewTurnRecord.transcript_segments_json.is_not(None),
+            )
+            .values(transcript_segments_json=None)
+        ).rowcount
         counts["interview_questions"] = session.execute(
             update(InterviewQuestionRecord)
             .where(InterviewQuestionRecord.interview_id.in_(interview_ids))
@@ -607,6 +679,18 @@ class CandidateDataDeletionService:
             update(InterviewAssessmentRecord)
             .where(InterviewAssessmentRecord.interview_id.in_(interview_ids))
             .values(strengths_json="[]", gaps_json="[]", rationale=ERASED_TEXT)
+        ).rowcount
+        counts["interview_criterion_assessments"] = session.execute(
+            update(InterviewCriterionAssessmentRecord)
+            .where(
+                InterviewCriterionAssessmentRecord.interview_id.in_(interview_ids)
+            )
+            .values(
+                evidence_json="[]",
+                explanation=ERASED_TEXT,
+                limitations_json="[]",
+                review_reason=ERASED_TEXT,
+            )
         ).rowcount
 
     @staticmethod

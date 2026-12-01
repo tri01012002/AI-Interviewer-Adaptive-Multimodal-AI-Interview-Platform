@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select
 
 from apps.api.main import app
 from config import settings
@@ -21,13 +21,12 @@ from services.database import (
     CandidateAvailabilityRequestRecord,
     CandidateCommunicationEventRecord,
     CandidateCommunicationRecord,
+    InterviewCriterionAssessmentRecord,
     InterviewRecord,
     InterviewScheduleEventRecord,
     InterviewScheduleRecord,
     RecruitmentApplicationRecord,
     RecruitmentCampaignExecutionRecord,
-    RecruitmentCampaignExecutionStepRecord,
-    RecruitmentCampaignHiringOutcomeRecord,
     RecruitmentCampaignRecord,
     SessionLocal,
 )
@@ -322,7 +321,54 @@ def _complete_candidate_interview(
     return interview_id, report
 
 
+def _finalize_evaluation_for_application(
+    client: TestClient,
+    tenant,
+    application_id: str,
+) -> None:
+    with SessionLocal() as session:
+        interview = session.execute(
+            select(InterviewRecord).where(
+                InterviewRecord.application_id == application_id
+            )
+        ).scalar_one_or_none()
+        if interview is None:
+            return
+        assessments = session.execute(
+            select(InterviewCriterionAssessmentRecord).where(
+                InterviewCriterionAssessmentRecord.interview_id == interview.id
+            )
+        ).scalars().all()
+        interview_id = interview.id
+    headers = tenant_headers(tenant.recruiter_headers, tenant.organization_id)
+    for assessment in assessments:
+        if assessment.reviewed_status is None:
+            response = client.post(
+                f"/api/v1/interview/{interview_id}/evaluation/assessments/"
+                f"{assessment.id}/override",
+                json={
+                    "reviewed_status": (
+                        assessment.assessment_status
+                        if assessment.assessment_status
+                        in {"meets", "partially_meets", "does_not_meet",
+                            "insufficient_evidence", "not_applicable"}
+                        else "insufficient_evidence"
+                    ),
+                    "reason": "Recruiter finalized the synthetic evaluation.",
+                },
+                headers=headers,
+            )
+            assert response.status_code == 200, response.text
+    finalized = client.post(
+        f"/api/v1/interview/{interview_id}/evaluation/finalize",
+        json={"reason": "Recruiter finalized the completed interview evaluation."},
+        headers=headers,
+    )
+    assert finalized.status_code == 200, finalized.text
+
+
 def _record_hire(client: TestClient, tenant, campaign_id: str, application_id: str):
+    _finalize_evaluation_for_application(client, tenant, application_id)
     response = client.post(
         f"/api/v1/recruitment-campaigns/{campaign_id}/applications/{application_id}/outcome",
         json={
@@ -1136,7 +1182,8 @@ def test_non_qualifying_outcomes_do_not_count_toward_headcount_target(
         },
         headers=tenant_headers(tenant.org_admin_headers, tenant.organization_id),
     )
-    assert outcome_res.status_code == 201
+    assert outcome_res.status_code == 409
+    assert "Finalized interview evaluation is required" in outcome_res.text
 
     progress2 = client.get(
         f"/api/v1/recruitment-campaigns/{campaign_id}/progress",
@@ -1144,3 +1191,74 @@ def test_non_qualifying_outcomes_do_not_count_toward_headcount_target(
     ).json()
     assert progress2["qualifying_hires"] == 0
     assert progress2["remaining_hires"] == 2
+
+
+def test_campaign_pause_resume_and_cancel_are_idempotent(
+    client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _setup_offline_env(monkeypatch, tmp_path)
+    tenant = create_tenant(client)
+    campaign_id = create_approved_campaign(client, tenant)
+    headers = tenant_headers(tenant.org_admin_headers, tenant.organization_id)
+
+    paused = client.post(
+        f"/api/v1/recruitment-campaigns/{campaign_id}/lifecycle",
+        json={
+            "action": "pause",
+            "idempotency_key": "campaign-pause-0001",
+            "reason": "Temporary operational pause.",
+        },
+        headers=headers,
+    )
+    assert paused.status_code == 200, paused.text
+    assert paused.json()["lifecycle_state"] == "paused"
+
+    replayed_pause = client.post(
+        f"/api/v1/recruitment-campaigns/{campaign_id}/lifecycle",
+        json={
+            "action": "pause",
+            "idempotency_key": "campaign-pause-0002",
+            "reason": "Temporary operational pause.",
+        },
+        headers=headers,
+    )
+    assert replayed_pause.status_code == 200
+
+    resumed = client.post(
+        f"/api/v1/recruitment-campaigns/{campaign_id}/lifecycle",
+        json={
+            "action": "resume",
+            "idempotency_key": "campaign-resume-0001",
+            "reason": None,
+        },
+        headers=headers,
+    )
+    assert resumed.status_code == 200
+    assert resumed.json()["lifecycle_state"] == "active"
+
+    cancelled = client.post(
+        f"/api/v1/recruitment-campaigns/{campaign_id}/lifecycle",
+        json={
+            "action": "cancel",
+            "idempotency_key": "campaign-cancel-0001",
+            "reason": "Synthetic campaign cancellation.",
+        },
+        headers=headers,
+    )
+    assert cancelled.status_code == 200
+    assert cancelled.json()["lifecycle_state"] == "cancelled"
+    assert cancelled.json()["approval_state"] == "rejected"
+
+    replayed_cancel = client.post(
+        f"/api/v1/recruitment-campaigns/{campaign_id}/lifecycle",
+        json={
+            "action": "cancel",
+            "idempotency_key": "campaign-cancel-0002",
+            "reason": "Synthetic campaign cancellation.",
+        },
+        headers=headers,
+    )
+    assert replayed_cancel.status_code == 200
+    assert replayed_cancel.json()["lifecycle_state"] == "cancelled"

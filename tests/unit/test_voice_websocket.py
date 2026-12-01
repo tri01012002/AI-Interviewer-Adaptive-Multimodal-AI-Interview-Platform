@@ -5,6 +5,7 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from apps.api.main import app
+from config import settings
 from tests.unit.tenant_test_utils import (
     create_candidate_through_invitation,
     create_tenant,
@@ -13,7 +14,10 @@ from tests.unit.tenant_test_utils import (
 
 
 @pytest.fixture
-def client():
+def client(monkeypatch):
+    monkeypatch.setattr(settings, "VOICE_ENABLED", True)
+    monkeypatch.setattr(settings, "STT_PROVIDER", "fake")
+    monkeypatch.setattr(settings, "TTS_PROVIDER", "fake")
     with TestClient(app) as test_client:
         yield test_client
 
@@ -47,7 +51,7 @@ def test_authenticated_voice_websocket_final_flow_and_duplicate_final(
                 "type": "audio.chunk",
                 "utterance_id": "voice-utt-1",
                 "audio_format": "pcm_s16le/16000/1",
-                "audio_base64": base64.b64encode(b"pcm").decode("ascii"),
+                "audio_base64": base64.b64encode(b"\x00\x00").decode("ascii"),
             }
         )
         assert websocket.receive_json()["type"] == "transcript.partial"

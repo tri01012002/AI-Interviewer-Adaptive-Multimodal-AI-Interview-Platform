@@ -26,11 +26,21 @@ import time
 import uuid
 from typing import Any
 
+from config import settings
 from utils import metrics
 from utils.logger import bind_log_context, get_logger
 
 REQUEST_ID_HEADER = "X-Request-ID"
-_PROBE_ROUTES = frozenset({"/health", "/health/live", "/health/ready", "/readiness", "/liveness"})
+_PROBE_ROUTES = frozenset(
+    {
+        "/health",
+        "/health/live",
+        "/health/ready",
+        "/health/worker/ready",
+        "/readiness",
+        "/liveness",
+    }
+)
 _UNMETERED_ROUTES = frozenset({"/metrics"})
 _REQUEST_ID_HEADER_BYTES = REQUEST_ID_HEADER.lower().encode("latin-1")
 _SAFE_REQUEST_ID = re.compile(r"[A-Za-z0-9._-]{1,128}")
@@ -61,7 +71,16 @@ def _inbound_request_id(scope: dict[str, Any]) -> str | None:
 
 def _route_template(scope: dict[str, Any]) -> str | None:
     route = scope.get("route")
-    return getattr(route, "path", None)
+    template = getattr(route, "path", None)
+    api_prefix = settings.API_PREFIX.rstrip("/")
+    if (
+        template
+        and api_prefix
+        and not template.startswith(f"{api_prefix}/")
+        and str(scope.get("path", "")).startswith(f"{api_prefix}/")
+    ):
+        return f"{api_prefix}{template}"
+    return template
 
 
 class RequestContextMiddleware:

@@ -22,6 +22,7 @@ from services.database import (
     AccessAuditRecord,
     CandidateCriterionAssessmentRecord,
     CandidateCVDocumentRecord,
+    CandidateRecord,
     CandidateScreeningRecord,
     RecruitmentApplicationRecord,
     RecruitmentCampaignRecord,
@@ -215,6 +216,39 @@ def create_candidate_and_campaign(client: TestClient, *, rubric=None):
     return tenant, candidate, candidate_headers, candidate_profile, campaign_id
 
 
+def test_candidate_withdrawal_is_idempotent_and_stops_pending_actions(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(settings, "CV_STORAGE_PATH", str(tmp_path))
+    tenant, _, candidate_headers, _, campaign_id = create_candidate_and_campaign(client)
+    submitted = submit_cv(
+        client,
+        tenant,
+        candidate_headers,
+        campaign_id,
+        make_docx("Synthetic engineer with Python."),
+    )
+    assert submitted.status_code == 202
+    application_id = submitted.json()["id"]
+    CandidateApplicationService.process_dispatched(application_id)
+    headers = tenant_headers(candidate_headers, tenant.organization_id)
+
+    response = client.post(
+        f"/api/v1/recruitment-applications/{application_id}/withdraw",
+        json={"reason": "Candidate decided not to continue."},
+        headers=headers,
+    )
+    assert response.status_code == 200
+    assert response.json()["status"] == "withdrawn"
+    replay = client.post(
+        f"/api/v1/recruitment-applications/{application_id}/withdraw",
+        json={"reason": "Candidate decided not to continue."},
+        headers=headers,
+    )
+    assert replay.status_code == 200
+    assert replay.json()["status"] == "withdrawn"
+
+
 def test_campaign_and_candidate_application_lists_are_scoped(
     client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -341,16 +375,27 @@ def test_cv_intake_is_idempotent_private_and_evidence_based(
     assert processed.screening["synthetic"] is False
     assert processed.screening["result_source"] == "deterministic"
     assert len(processed.screening["rubric_version"]) == 64
-    assert processed.screening["rubric_snapshot"] == json.loads(
-        stored_campaign.competency_rubric_json
-    )
+    assert [
+        item["criterion_id"] for item in processed.screening["rubric_snapshot"]
+    ] == [
+        item["criterion_id"]
+        for item in json.loads(stored_campaign.competency_rubric_json)
+    ]
+    assert processed.screening["is_stale"] is False
+    assert processed.screening["recommendation"] == "human_review_required"
     assessments = {
         item["criterion_id"]: item
         for item in processed.screening["assessments"]
     }
     assert assessments, processed.screening
-    assert assessments["python"]["score"] == 4
+    assert assessments["python"]["assessment_status"] == "partially_meets"
+    assert assessments["python"]["score"] is None
+    assert assessments["python"]["confidence"] is None
+    assert assessments["python"]["evidence"][0]["source"] == (
+        "cv_work_or_project_usage"
+    )
     assert assessments["python"]["evidence"][0]["quote"].find("Python") >= 0
+    assert assessments["kubernetes"]["assessment_status"] == "insufficient_evidence"
     assert assessments["kubernetes"]["score"] is None
     assert assessments["kubernetes"]["evidence"] == []
     assert "does not mean" in assessments["kubernetes"]["uncertainty"]
@@ -443,8 +488,151 @@ def test_valid_pdf_upload_is_parsed_with_source_evidence(
         for item in result.screening["assessments"]
         if item["criterion_id"] == "python"
     )
-    assert python_assessment["score"] == 4
+    assert python_assessment["assessment_status"] == "insufficient_evidence"
+    assert python_assessment["score"] is None
     assert python_assessment["evidence"][0]["quote"].find("Python") >= 0
+
+
+@pytest.mark.parametrize("changed_input", ["parsed_cv", "campaign_rubric"])
+def test_changed_screening_inputs_are_stale_and_cannot_be_reviewed(
+    changed_input: str,
+    client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(settings, "CV_STORAGE_PATH", str(tmp_path))
+    tenant, _, candidate_headers, _, campaign_id = create_candidate_and_campaign(client)
+    submitted = submit_cv(
+        client,
+        tenant,
+        candidate_headers,
+        campaign_id,
+        make_docx(
+            "Work Experience",
+            "Company: Synthetic Systems",
+            "Responsibilities: Built Python services.",
+        ),
+    )
+    application_id = submitted.json()["id"]
+    processed = CandidateApplicationService.process_dispatched(application_id)
+    assert processed is not None
+    assert processed.screening["is_stale"] is False
+
+    with SessionLocal.begin() as session:
+        if changed_input == "parsed_cv":
+            document = session.execute(
+                select(CandidateCVDocumentRecord).where(
+                    CandidateCVDocumentRecord.application_id == application_id
+                )
+            ).scalar_one()
+            document.parsed_output_json = json.dumps(
+                {"parser_version": "synthetic-changed"}
+            )
+        else:
+            campaign = session.get(RecruitmentCampaignRecord, campaign_id)
+            assert campaign is not None
+            rubric = json.loads(campaign.competency_rubric_json)
+            rubric[0]["importance"] = 2.0
+            campaign.competency_rubric_json = json.dumps(rubric)
+
+    recruiter = tenant_headers(
+        tenant.org_admin_headers,
+        tenant.organization_id,
+    )
+    current = client.get(
+        f"/api/v1/recruitment-applications/{application_id}",
+        headers=recruiter,
+    )
+    assert current.status_code == 200
+    assert current.json()["screening"]["is_stale"] is True
+    review = client.post(
+        f"/api/v1/recruitment-applications/{application_id}/review",
+        json={
+            "criteria": [
+                {"criterion_id": "python", "status": "confirmed"}
+            ]
+        },
+        headers=recruiter,
+    )
+    assert review.status_code == 409
+    requested = client.post(
+        f"/api/v1/recruitment-applications/{application_id}/rescreen",
+        headers=recruiter,
+    )
+    assert requested.status_code == 202, requested.text
+    assert requested.json()["status"] == "pending"
+    replayed_request = client.post(
+        f"/api/v1/recruitment-applications/{application_id}/rescreen",
+        headers=recruiter,
+    )
+    assert replayed_request.status_code == 202
+    assert replayed_request.json()["id"] == application_id
+
+    refreshed = CandidateApplicationService.process_dispatched(application_id)
+    assert refreshed is not None
+    assert refreshed.status == "needs_review"
+    assert refreshed.screening["is_stale"] is False
+    with SessionLocal() as session:
+        screening_id = session.scalar(
+            select(CandidateScreeningRecord.id).where(
+                CandidateScreeningRecord.application_id == application_id
+            )
+        )
+        assert session.scalar(
+            select(func.count(CandidateCriterionAssessmentRecord.id)).where(
+                CandidateCriterionAssessmentRecord.screening_id == screening_id
+            )
+        ) == 2
+
+
+def test_structured_cv_is_persisted_without_overwriting_manual_candidate_profile(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(settings, "CV_STORAGE_PATH", str(tmp_path))
+    tenant, _, candidate_headers, profile, campaign_id = create_candidate_and_campaign(client)
+    candidate_id = profile["candidate_id"]
+    headers = tenant_headers(candidate_headers, tenant.organization_id)
+    manual = client.patch(
+        f"/api/v1/candidates/{candidate_id}",
+        json={"name": "Manual Candidate Name", "phone": "+14155550123"},
+        headers=headers,
+    )
+    assert manual.status_code == 200, manual.text
+
+    submitted = submit_cv(
+        client,
+        tenant,
+        candidate_headers,
+        campaign_id,
+        make_docx(
+            "Full Name: CV Self Reported Name",
+            "Email: cv.person@example.test",
+            "Work Experience",
+            "Company: Synthetic Employer",
+            "Position: Software Engineer",
+            "Responsibilities: Built Python APIs.",
+        ),
+    )
+    assert submitted.status_code == 202, submitted.text
+    processed = CandidateApplicationService.process_dispatched(submitted.json()["id"])
+    assert processed is not None and processed.status == "needs_review"
+    assert processed.parsed_cv["personal_information"]["full_name"]["value"] == (
+        "CV Self Reported Name"
+    )
+    assert processed.parsed_cv["personal_information"]["full_name"]["evidence"]["text"] == (
+        "Full Name: CV Self Reported Name"
+    )
+
+    with SessionLocal() as session:
+        candidate = session.get(CandidateRecord, candidate_id)
+        document = session.execute(
+            select(CandidateCVDocumentRecord).where(
+                CandidateCVDocumentRecord.application_id == submitted.json()["id"]
+            )
+        ).scalar_one()
+        assert candidate.name == "Manual Candidate Name"
+        assert candidate.phone == "+14155550123"
+        assert document.parser_version.startswith("candidate-cv-heuristic-")
 
 
 def test_unsafe_filename_never_becomes_a_storage_path(

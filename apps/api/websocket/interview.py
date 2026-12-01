@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 
+from apps.api.middleware.rate_limit import enforce_rate_limit
 from apps.api.v1.routes.interview import service as interview_service
 from config import settings
 from services.auth_service import decode_token
@@ -20,6 +21,7 @@ from services.support_access_audit import (
 )
 from services.tenant_authorization import TenantContext, resolve_tenant_context
 from services.user_store import UserStore
+from utils import metrics
 from voice.contracts import ClientVoiceEvent, VoiceErrorCode, VoiceServerEvent
 from voice.factory import create_providers
 from voice.session import VoiceSessionService
@@ -160,14 +162,29 @@ class _VoiceConnection:
         self.current_utterance_id: str | None = None
 
     async def run(self) -> None:
+        outcome = "server_close"
+        metrics.inc("voice_websocket_connections_total")
         try:
             await self.send(
                 VoiceServerEvent(type="session.ready", session_id=self.session.session_id)
             )
             while not self.closed:
-                message = await self.websocket.receive()
+                try:
+                    message = await asyncio.wait_for(
+                        self.websocket.receive(),
+                        timeout=settings.VOICE_WS_IDLE_TIMEOUT_SECONDS,
+                    )
+                except asyncio.TimeoutError:
+                    await self.send(
+                        self.session.error(
+                            VoiceErrorCode.SESSION_ERROR,
+                            "Voice session idle timeout.",
+                        )
+                    )
+                    break
                 message_type = message.get("type")
                 if message_type == "websocket.disconnect":
+                    outcome = "client_disconnect"
                     break
                 if message_type != "websocket.receive":
                     continue
@@ -176,14 +193,16 @@ class _VoiceConnection:
                 elif message.get("bytes") is not None:
                     await self.on_bytes(message["bytes"])
         except WebSocketDisconnect:
-            pass
+            outcome = "client_disconnect"
         except Exception:
+            outcome = "error"
             logger.exception("Voice session error")
             await self.send(self.session.error(VoiceErrorCode.SESSION_ERROR, "Internal error"))
         finally:
             self.closed = True
             await self.stop_processing()
             await self.session.close()
+            metrics.inc("voice_websocket_disconnections_total", {"outcome": outcome})
 
     async def send(self, event: VoiceServerEvent) -> None:
         if self.closed:
@@ -243,6 +262,8 @@ class _VoiceConnection:
         had_error = await self.pump(self.session.stream_events(self.interview_id, event))
         if event_type == "audio.start" and not had_error:
             self.current_utterance_id = event.utterance_id
+        if event_type == "session.stop":
+            self.closed = True
 
     async def start_answer(self, event: ClientVoiceEvent) -> None:
         if self.processing is not None and not self.processing.done():
@@ -251,6 +272,35 @@ class _VoiceConnection:
                 "An answer is already being processed; retry after it completes.",
                 retryable=True,
             ))
+            return
+        if not event.utterance_id:
+            await self.pump(self.session.stream_events(self.interview_id, event))
+            return
+        try:
+            enforce_rate_limit(
+                "voice_answer",
+                f"user:{self.session.user_id}",
+                settings.VOICE_RATE_LIMIT,
+            )
+        except HTTPException as exc:
+            self.current_utterance_id = None
+            await self.session.cancel_utterance(event.utterance_id)
+            if exc.status_code == 429:
+                await self.send(
+                    self.session.error(
+                        VoiceErrorCode.RATE_LIMITED,
+                        "Voice answer limit reached; retry later.",
+                        retryable=True,
+                    )
+                )
+            else:
+                await self.send(
+                    self.session.error(
+                        VoiceErrorCode.BUSY,
+                        "Voice answers are temporarily unavailable; retry later.",
+                        retryable=True,
+                    )
+                )
             return
         await self.stop_processing()  # reap the finished task, if any
         self.current_utterance_id = None
@@ -265,6 +315,9 @@ class _VoiceConnection:
             await self.send(self.session.error(VoiceErrorCode.PROTOCOL_ERROR, "No active audio session"))
             return
         if len(audio_bytes) > settings.VOICE_MAX_AUDIO_CHUNK_BYTES:
+            metrics.inc(
+                "voice_audio_validation_failures_total", {"reason": "chunk_too_large"}
+            )
             await self.send(self.session.error(VoiceErrorCode.AUDIO_TOO_LARGE, "Audio chunk exceeds size limit"))
             return
         for response in await self.session._audio_chunk_binary(self.current_utterance_id, audio_bytes):

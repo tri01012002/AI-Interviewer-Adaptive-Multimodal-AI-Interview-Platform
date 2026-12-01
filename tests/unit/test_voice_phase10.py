@@ -2,13 +2,19 @@
 import asyncio
 import base64
 import json
+from unittest.mock import AsyncMock, MagicMock
+
 import pytest
-import time
-from unittest.mock import AsyncMock, MagicMock, patch
-from voice.contracts import ClientVoiceEvent, STTEvent, VoiceErrorCode, AudioFormat
-from voice.session import VoiceSessionService
-from voice.real_providers import AssemblyAISTTProvider, ElevenLabsTTSProvider, STTProviderError, TTSProviderError
+
+from voice.contracts import AudioFormat, ClientVoiceEvent, STTEvent, VoiceErrorCode
 from voice.providers import FakeSTTProvider, FakeTTSProvider, FakeVADProvider
+from voice.real_providers import (
+    AssemblyAISTTProvider,
+    ElevenLabsTTSProvider,
+    STTProviderError,
+    TTSProviderError,
+)
+from voice.session import VoiceSessionService
 
 
 def async_test(coro):
@@ -114,7 +120,7 @@ class TestBinaryAudioFrames:
         @async_test
         async def run_test():
             interview_service = MagicMock()
-            interview_service.get_interview.return_value = {"state": "active"}
+            interview_service.get_interview.return_value = {"status": "active"}
             interview_service.submit_answer.return_value = {"current_question": "What is your experience?"}
 
             session = VoiceSessionService(
@@ -126,6 +132,9 @@ class TestBinaryAudioFrames:
                 tts=FakeTTSProvider(),
             )
 
+            await session.handle(
+                "int_1", ClientVoiceEvent(type="audio.start", utterance_id="utt_1")
+            )
             audio_chunk = b"\x00\x01" * 1000
             responses = await session._audio_chunk_binary("utt_1", audio_chunk)
             assert any(r.type == "transcript.partial" for r in responses)
@@ -136,13 +145,18 @@ class TestBinaryAudioFrames:
         @async_test
         async def run_test():
             interview_service = MagicMock()
+            interview_service.get_interview.return_value = {"status": "active"}
             session = VoiceSessionService(
                 interview_service,
                 user_id="user123",
                 role="candidate",
                 max_chunk_bytes=1024,
+                stt=FakeSTTProvider(),
             )
 
+            await session.handle(
+                "int_1", ClientVoiceEvent(type="audio.start", utterance_id="utt_1")
+            )
             oversized_audio = b"\x00" * 2048
             responses = await session._audio_chunk_binary("utt_1", oversized_audio)
             assert any(r.code == VoiceErrorCode.AUDIO_TOO_LARGE for r in responses)
@@ -153,13 +167,18 @@ class TestBinaryAudioFrames:
         @async_test
         async def run_test():
             interview_service = MagicMock()
+            interview_service.get_interview.return_value = {"status": "active"}
             session = VoiceSessionService(
                 interview_service,
                 user_id="user123",
                 role="candidate",
                 max_buffer_bytes=2048,
+                stt=FakeSTTProvider(),
             )
 
+            await session.handle(
+                "int_1", ClientVoiceEvent(type="audio.start", utterance_id="utt_1")
+            )
             chunk1 = b"\x00" * 1500
             await session._audio_chunk_binary("utt_1", chunk1)
             
@@ -196,6 +215,10 @@ class TestProviderErrorNormalization:
                 stt=mock_stt,
             )
 
+            await session.handle(
+                "int_1", ClientVoiceEvent(type="audio.start", utterance_id="utt_1")
+            )
+            session.buffers["utt_1"].extend(b"\x00\x00")
             event = ClientVoiceEvent(type="audio.end", utterance_id="utt_1")
             responses = await session._audio_end("int_1", event)
             error_response = [r for r in responses if r.code == VoiceErrorCode.STT_AUTH_ERROR]
@@ -236,6 +259,10 @@ class TestProviderErrorNormalization:
                 tts=mock_tts,
             )
 
+            await session.handle(
+                "int_1", ClientVoiceEvent(type="audio.start", utterance_id="utt_1")
+            )
+            session.buffers["utt_1"].extend(b"\x00\x00")
             event = ClientVoiceEvent(type="audio.end", utterance_id="utt_1")
             responses = await session._audio_end("int_1", event)
             
@@ -261,9 +288,14 @@ class TestIdempotency:
                 interview_service,
                 user_id="user123",
                 role="candidate",
+                stt=FakeSTTProvider(),
                 tts=FakeTTSProvider(),
             )
 
+            await session.handle(
+                "int_1", ClientVoiceEvent(type="audio.start", utterance_id="utt_1")
+            )
+            session.buffers["utt_1"].extend(b"\x00\x00")
             event = ClientVoiceEvent(type="audio.end", utterance_id="utt_1")
             responses1 = await session._audio_end("int_1", event)
             call_count_after_first = interview_service.submit_answer.call_count
@@ -322,6 +354,10 @@ class TestStreamingSemantics:
                 stt=mock_stt,
             )
 
+            interview_service.get_interview.return_value = {"status": "active"}
+            await session.handle(
+                "int_1", ClientVoiceEvent(type="audio.start", utterance_id="utt_1")
+            )
             event = ClientVoiceEvent(type="audio.chunk", utterance_id="utt_1", audio_base64=base64.b64encode(b"\x00\x01" * 100).decode())
             responses = await session._audio_chunk(event)
             assert any(r.type == "transcript.partial" for r in responses)
@@ -353,6 +389,10 @@ class TestStreamingSemantics:
                 tts=FakeTTSProvider(),
             )
 
+            await session.handle(
+                "int_1", ClientVoiceEvent(type="audio.start", utterance_id="utt_1")
+            )
+            session.buffers["utt_1"].extend(b"\x00\x00")
             event = ClientVoiceEvent(type="audio.end", utterance_id="utt_1")
             responses = await session._audio_end("int_1", event)
             interview_service.submit_answer.assert_called_once()

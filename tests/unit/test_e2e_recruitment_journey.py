@@ -12,7 +12,7 @@ outage and partial file deletion.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -68,7 +68,7 @@ from tests.unit.test_campaign_lifecycle import (
     _setup_offline_env,
     _wake_execution,
 )
-from tests.unit.test_interview_scheduling import _confirm, _future_local_slots
+from tests.unit.test_interview_scheduling import _future_local_slots
 from tests.unit.test_recruitment_candidate_intake import (
     create_approved_campaign,
     make_docx,
@@ -364,8 +364,15 @@ def test_core_recruitment_journey_end_to_end(
     assert screened.status_code == 200, screened.text
     screening = screened.json()["screening"]
     assert screening["result_source"] == "deterministic"
-    scores = {item["criterion_id"]: item["score"] for item in screening["assessments"]}
-    assert scores == {"python": 4, "kubernetes": 3}
+    assessments = {
+        item["criterion_id"]: item for item in screening["assessments"]
+    }
+    assert assessments["python"]["assessment_status"] == "partially_meets"
+    assert assessments["python"]["score"] is None
+    assert assessments["kubernetes"]["assessment_status"] == "partially_meets"
+    assert assessments["kubernetes"]["score"] is None
+    assert screening["overall_score"] is None
+    assert screening["recommendation"] == "human_review_required"
 
     # 8. Human review of every criterion.
     reviewed = client.post(
@@ -434,7 +441,7 @@ def test_core_recruitment_journey_end_to_end(
     )
     assert availability.status_code == 200, availability.text
 
-    # 10. The worker proposes the schedule; the interviewer confirms it.
+    # 10. The worker offers the schedule; the candidate selects a slot.
     _run_worker_until_idle()
     with SessionLocal() as session:
         schedule = session.execute(
@@ -452,19 +459,36 @@ def test_core_recruitment_journey_end_to_end(
         start_endpoint, json={"schedule_id": schedule_payload["id"], "mode": "text"}, headers=candidate
     )
     assert early.status_code == 409, early.text
-    confirmed = _confirm(client, tenant, schedule_payload, headers=recruiter)
-    assert confirmed.status_code == 200, confirmed.text
-    assert confirmed.json()["status"] == "confirmed_internal"
+    selected = client.post(
+        f"/api/v1/interview-schedules/{schedule_payload['id']}/select",
+        json={"expected_version": schedule_payload["version"]},
+        headers=candidate,
+    )
+    assert selected.status_code == 200, selected.text
+    assert selected.json()["status"] == "confirmed_internal"
 
     # 14 (fixtures). Retrieval corpus: this campaign, another org-A campaign, org B.
     suffix = uuid4().hex[:8]
     own_doc = f"journey-own-campaign-{suffix}"
     other_campaign_doc = f"journey-other-campaign-{suffix}"
     other_org_doc = f"journey-other-org-{suffix}"
+
+    def journey_chunks(document_id: str, organization_id: str, job_id: str):
+        return [
+            replace(chunk, text=f"{chunk.text} Senior Software Engineer")
+            for chunk in _chunk(document_id, organization_id, job_id=job_id)
+        ]
+
     _ingest(
-        _chunk(own_doc, org_id, job_id=campaign_scope_key(campaign_id)),
-        _chunk(other_campaign_doc, org_id, job_id=campaign_scope_key(str(uuid4()))),
-        _chunk(other_org_doc, other_tenant.organization_id, job_id=campaign_scope_key(campaign_id)),
+        journey_chunks(own_doc, org_id, campaign_scope_key(campaign_id)),
+        journey_chunks(
+            other_campaign_doc, org_id, campaign_scope_key(str(uuid4()))
+        ),
+        journey_chunks(
+            other_org_doc,
+            other_tenant.organization_id,
+            campaign_scope_key(campaign_id),
+        ),
     )
 
     # 11. The candidate starts the campaign interview (allowlisted view).
@@ -718,9 +742,15 @@ def test_cross_tenant_staff_get_not_found_for_campaign_application_interview_and
             f"/api/v1/recruitment-campaigns/{data.campaign_id}",
             f"/api/v1/recruitment-campaigns/{data.campaign_id}/progress",
             f"/api/v1/recruitment-applications/{data.application_id}",
+            f"/api/v1/recruitment-applications/{data.application_id}/rescreen",
             f"/api/v1/interview/{interview_id}",
         ):
-            assert client.get(path, headers=headers).status_code == 404, path
+            response = (
+                client.post(path, headers=headers)
+                if path.endswith("/rescreen")
+                else client.get(path, headers=headers)
+            )
+            assert response.status_code == 404, path
         hire = client.post(
             f"/api/v1/recruitment-campaigns/{data.campaign_id}/applications/"
             f"{data.application_id}/outcome",

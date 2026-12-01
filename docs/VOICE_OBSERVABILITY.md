@@ -25,7 +25,14 @@ only emits structured metadata and does not claim a production benchmark.
 
 Current stable codes include `VOICE_INVALID_EVENT`, `VOICE_INVALID_AUDIO`,
 `VOICE_AUDIO_TOO_LARGE`, `VOICE_BUFFER_OVERFLOW`, `VOICE_INTERVIEW_FORBIDDEN`, `STT_PROVIDER_ERROR`,
-`STT_TIMEOUT`, `TURN_COMMIT_FAILED`, and `TTS_PROVIDER_ERROR`.
+`STT_TIMEOUT`, `STT_UNAVAILABLE`, `VOICE_RATE_LIMITED`, `VOICE_BUSY`,
+`TURN_COMMIT_FAILED`, `TTS_PROVIDER_ERROR`, and
+`TTS_UNAVAILABLE`.
+
+Completed voice answers are rate-limited per authenticated user using
+`VOICE_RATE_LIMIT` over a fixed 60-second window. A limit rejection discards the
+current buffered utterance and returns `VOICE_RATE_LIMITED`; a fail-closed
+rate-limit backend outage returns retryable `VOICE_BUSY`.
 
 ## Privacy Rules
 

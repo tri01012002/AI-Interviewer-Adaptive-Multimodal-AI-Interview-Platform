@@ -1,3 +1,4 @@
+import json
 from uuid import uuid4
 
 import pytest
@@ -8,7 +9,14 @@ from apps.api import main as api_main
 from apps.api.main import app
 from apps.api.v1.routes.interview import service as interview_service
 from integrations.llm_providers.provider import LLMTimeoutError
-from services.database import InterviewQuestionRecord, InterviewTurnRecord, SessionLocal
+from services.database import (
+    AccessAuditRecord,
+    InterviewCriterionAssessmentRecord,
+    InterviewQuestionRecord,
+    InterviewRecord,
+    InterviewTurnRecord,
+    SessionLocal,
+)
 from services.interview_service import InterviewProcessingError
 from services.user_store import UserStore
 from tests.unit.tenant_test_utils import (
@@ -91,16 +99,151 @@ def test_submit_answer_endpoint_updates_state_and_scores(client: TestClient):
     payload = response.json()
     # Candidates receive the allowlisted view only (Phase E contract); scoring
     # internals are verified through the recruiter (staff) view.
-    for internal in ("skills", "evaluation", "overall_score", "question_source"):
+    for internal in (
+        "skills",
+        "evaluation",
+        "overall_score",
+        "question_source",
+        "criterion_assessments",
+    ):
         assert internal not in payload
     staff = client.get(
         f"/api/v1/interview/{interview_id}",
         headers=tenant_headers(tenant.recruiter_headers, tenant.organization_id),
     ).json()
-    assert staff["skills"]["general"]["score"] >= 3
+    assert "score" not in staff["skills"]["general"]
+    assert staff["skills"]["general"]["assessment_status"] == "insufficient_evidence"
     assert staff["evaluation"]["assessment"]["competency"] == "general"
-    assert staff["overall_score"] >= 0
+    assert staff["overall_score"] is None
+    assert staff["criterion_assessments"]
     assert staff["question_source"] == "deterministic"
+
+
+def test_answer_size_is_bounded_before_provider_processing(client: TestClient):
+    tenant, headers, candidate_id = tenant_flow(client)
+    interview_id = start_interview(client, tenant, candidate_id)["interview_id"]
+
+    response = client.post(
+        f"/api/v1/interview/{interview_id}/answer",
+        json={"turn_id": "oversized-answer", "answer": "x" * 12001},
+        headers=headers,
+    )
+
+    assert response.status_code == 422
+
+
+def test_recruiter_override_requires_reason_and_preserves_original_assessment(
+    client: TestClient,
+):
+    tenant, candidate_headers, candidate_id = tenant_flow(client)
+    interview_id = start_interview(client, tenant, candidate_id)["interview_id"]
+    answer = client.post(
+        f"/api/v1/interview/{interview_id}/answer",
+        json={
+            "turn_id": f"review-{uuid4()}",
+            "answer": "I implemented a Python API and reduced latency by 40%.",
+        },
+        headers=candidate_headers,
+    )
+    assert answer.status_code == 200
+
+    with SessionLocal.begin() as session:
+        interview = session.get(InterviewRecord, interview_id)
+        interview_state = json.loads(interview.state_json)
+        interview_state["status"] = "active"
+        interview.state_json = json.dumps(interview_state)
+
+    with SessionLocal() as session:
+        assessment = session.execute(
+            select(InterviewCriterionAssessmentRecord).where(
+                InterviewCriterionAssessmentRecord.interview_id == interview_id
+            )
+        ).scalar_one()
+        assessment_id = assessment.id
+        original_status = assessment.assessment_status
+
+    endpoint = (
+        f"/api/v1/interview/{interview_id}/evaluation/assessments/"
+        f"{assessment_id}/override"
+    )
+    review_headers = tenant_headers(
+        tenant.recruiter_headers, tenant.organization_id
+    )
+    active_review = client.post(
+        endpoint,
+        json={"reviewed_status": "meets", "reason": "Premature review"},
+        headers=review_headers,
+    )
+    assert active_review.status_code == 409
+
+    with SessionLocal.begin() as session:
+        interview = session.get(InterviewRecord, interview_id)
+        interview_state = json.loads(interview.state_json)
+        interview_state["status"] = "completed"
+        interview.state_json = json.dumps(interview_state)
+    missing_reason = client.post(
+        endpoint,
+        json={"reviewed_status": "meets", "reason": "   "},
+        headers=review_headers,
+    )
+    assert missing_reason.status_code == 422
+
+    candidate_attempt = client.post(
+        endpoint,
+        json={"reviewed_status": "meets", "reason": "Reviewed answer"},
+        headers=candidate_headers,
+    )
+    assert candidate_attempt.status_code == 403
+    other_tenant = create_tenant(client, name="Other Review Organization")
+    cross_tenant_attempt = client.post(
+        endpoint,
+        json={"reviewed_status": "meets", "reason": "Cross-tenant attempt"},
+        headers=tenant_headers(
+            other_tenant.recruiter_headers, other_tenant.organization_id
+        ),
+    )
+    assert cross_tenant_attempt.status_code == 404
+
+    reviewed = client.post(
+        endpoint,
+        json={
+            "reviewed_status": "partially_meets",
+            "reason": "Recruiter verified the implementation example.",
+        },
+        headers=review_headers,
+    )
+    assert reviewed.status_code == 200, reviewed.text
+    body = reviewed.json()
+    assert body["assessment_status"] == original_status
+    assert body["recruiter_override"]["status"] == "partially_meets"
+    assert body["recruiter_override"]["reason"] == (
+        "Recruiter verified the implementation example."
+    )
+    assert body["recruiter_override"]["reviewed_by_user_id"] == tenant.recruiter["id"]
+
+    staff_view = client.get(
+        f"/api/v1/interview/{interview_id}",
+        headers=review_headers,
+    )
+    assert staff_view.status_code == 200
+    visible = staff_view.json()["criterion_assessments"][0]
+    assert visible["assessment_status"] == original_status
+    assert visible["recruiter_override"]["status"] == "partially_meets"
+
+    with SessionLocal() as session:
+        persisted = session.get(InterviewCriterionAssessmentRecord, assessment_id)
+        assert persisted.assessment_status == original_status
+        assert persisted.reviewed_status == "partially_meets"
+        audit = session.execute(
+            select(AccessAuditRecord).where(
+                AccessAuditRecord.resource_type == "interview_criterion_assessment",
+                AccessAuditRecord.resource_id == assessment_id,
+                AccessAuditRecord.action
+                == "interview_criterion_assessment_overridden",
+            )
+        ).scalar_one()
+        assert audit.actor_user_id == tenant.recruiter["id"]
+        assert audit.organization_id == tenant.organization_id
 
 
 def test_duplicate_turn_id_replays_without_appending_history(client: TestClient):
@@ -225,6 +368,15 @@ async def test_production_startup_skips_development_database_and_admin_bootstrap
     monkeypatch.setattr(api_main.settings, "ENVIRONMENT", "production")
     monkeypatch.setattr(api_main.settings, "SECRET_KEY", "production-test-secret-key-that-is-long-enough")
     monkeypatch.setattr(api_main.settings, "ENABLE_DEV_ADMIN_BOOTSTRAP", False)
+    monkeypatch.setattr(api_main.settings, "DEBUG", False)
+    monkeypatch.setattr(
+        api_main.settings,
+        "DATABASE_URL",
+        "postgresql+psycopg2://test:test@127.0.0.1/test_task8_only",
+    )
+    monkeypatch.setattr(api_main.settings, "RATE_LIMIT_ENABLED", True)
+    monkeypatch.setattr(api_main.settings, "RATE_LIMIT_FAIL_OPEN", False)
+    monkeypatch.setattr(api_main.settings, "REDIS_URL", "redis://localhost:6379/0")
     monkeypatch.setattr(api_main, "RedisClient", RedisClientStub)
     monkeypatch.setattr(api_main, "init_db", lambda: pytest.fail("production must use migrations"))
     monkeypatch.setattr(
@@ -248,4 +400,63 @@ def test_production_security_requires_private_secret_and_disabled_bootstrap(monk
     monkeypatch.setattr(api_main.settings, "SECRET_KEY", "production-test-secret-key-that-is-long-enough")
     monkeypatch.setattr(api_main.settings, "ENABLE_DEV_ADMIN_BOOTSTRAP", True)
     with pytest.raises(RuntimeError, match="BOOTSTRAP"):
+        api_main.validate_production_security()
+
+
+def test_production_security_rejects_debug_and_fail_open_rate_limits(monkeypatch):
+    monkeypatch.setattr(api_main.settings, "ENVIRONMENT", "production")
+    monkeypatch.setattr(api_main.settings, "SECRET_KEY", "production-test-secret-key-that-is-long-enough")
+    monkeypatch.setattr(api_main.settings, "ENABLE_DEV_ADMIN_BOOTSTRAP", False)
+    monkeypatch.setattr(api_main.settings, "DEBUG", True)
+    monkeypatch.setattr(
+        api_main.settings,
+        "DATABASE_URL",
+        "postgresql+psycopg2://test:test@127.0.0.1/test_task8_only",
+    )
+    monkeypatch.setattr(api_main.settings, "RATE_LIMIT_ENABLED", True)
+    monkeypatch.setattr(api_main.settings, "RATE_LIMIT_FAIL_OPEN", False)
+
+    with pytest.raises(RuntimeError, match="DEBUG"):
+        api_main.validate_production_security()
+
+    monkeypatch.setattr(api_main.settings, "DEBUG", False)
+    monkeypatch.setattr(api_main.settings, "RATE_LIMIT_FAIL_OPEN", True)
+    with pytest.raises(RuntimeError, match="fail closed"):
+        api_main.validate_production_security()
+
+
+def test_production_security_requires_postgresql(monkeypatch):
+    monkeypatch.setattr(api_main.settings, "ENVIRONMENT", "production")
+    monkeypatch.setattr(api_main.settings, "SECRET_KEY", "production-test-secret-key-that-is-long-enough")
+    monkeypatch.setattr(api_main.settings, "ENABLE_DEV_ADMIN_BOOTSTRAP", False)
+    monkeypatch.setattr(api_main.settings, "DEBUG", False)
+    monkeypatch.setattr(api_main.settings, "DATABASE_URL", "sqlite:///storage/not-for-production.db")
+    monkeypatch.setattr(api_main.settings, "RATE_LIMIT_ENABLED", True)
+    monkeypatch.setattr(api_main.settings, "RATE_LIMIT_FAIL_OPEN", False)
+    monkeypatch.setattr(api_main.settings, "REDIS_URL", "redis://localhost:6379/0")
+
+    with pytest.raises(RuntimeError, match="PostgreSQL"):
+        api_main.validate_production_security()
+
+
+def test_production_security_requires_one_api_worker_per_container(monkeypatch):
+    monkeypatch.setattr(api_main.settings, "ENVIRONMENT", "production")
+    monkeypatch.setattr(
+        api_main.settings,
+        "SECRET_KEY",
+        "synthetic-production-secret-key-long-enough",
+    )
+    monkeypatch.setattr(api_main.settings, "ENABLE_DEV_ADMIN_BOOTSTRAP", False)
+    monkeypatch.setattr(api_main.settings, "DEBUG", False)
+    monkeypatch.setattr(
+        api_main.settings,
+        "DATABASE_URL",
+        "postgresql+psycopg2://synthetic:synthetic@127.0.0.1/test",
+    )
+    monkeypatch.setattr(api_main.settings, "RATE_LIMIT_ENABLED", True)
+    monkeypatch.setattr(api_main.settings, "RATE_LIMIT_FAIL_OPEN", False)
+    monkeypatch.setattr(api_main.settings, "REDIS_URL", "redis://localhost:6379/0")
+    monkeypatch.setattr(api_main.settings, "API_WORKERS", 2)
+
+    with pytest.raises(RuntimeError, match="one API worker"):
         api_main.validate_production_security()

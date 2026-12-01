@@ -112,7 +112,7 @@ def _seed_tenant_chunk(organization_id: str) -> tuple[str, str]:
             DocumentChunk(
                 document_id,
                 "c0",
-                f"{token} rollout latency guidance",
+                "Synthetic Engineer projects and problems relevant to this role",
                 competency=None,
                 scope="organization",
                 organization_id=organization_id,
