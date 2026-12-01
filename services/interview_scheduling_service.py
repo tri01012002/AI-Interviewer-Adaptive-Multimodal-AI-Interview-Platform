@@ -201,18 +201,22 @@ class InterviewSchedulingService:
 
     @staticmethod
     def _load_application(session, campaign_id: str, application_id: str, context: TenantContext):
+        campaign = session.execute(
+            select(RecruitmentCampaignRecord)
+            .where(
+                RecruitmentCampaignRecord.id == campaign_id,
+                RecruitmentCampaignRecord.organization_id == context.organization_id,
+            )
+            .with_for_update()
+        ).scalar_one_or_none()
         application = session.execute(
-            select(RecruitmentApplicationRecord).where(
+            select(RecruitmentApplicationRecord)
+            .where(
                 RecruitmentApplicationRecord.id == application_id,
                 RecruitmentApplicationRecord.campaign_id == campaign_id,
                 RecruitmentApplicationRecord.organization_id == context.organization_id,
             )
-        ).scalar_one_or_none()
-        campaign = session.execute(
-            select(RecruitmentCampaignRecord).where(
-                RecruitmentCampaignRecord.id == campaign_id,
-                RecruitmentCampaignRecord.organization_id == context.organization_id,
-            )
+            .with_for_update()
         ).scalar_one_or_none()
         if application is None or campaign is None:
             raise HTTPException(status_code=404, detail="Application not found")
@@ -221,8 +225,10 @@ class InterviewSchedulingService:
 
     @staticmethod
     def _ensure_eligible(application, campaign) -> None:
-        if application.status != "needs_review" or not RecruitmentCampaignService.approval_is_current(
-            campaign
+        if (
+            application.status != "needs_review"
+            or campaign.lifecycle_state != "active"
+            or not RecruitmentCampaignService.approval_is_current(campaign)
         ):
             raise HTTPException(
                 status_code=409,

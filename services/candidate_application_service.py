@@ -41,7 +41,9 @@ from services.database import (
     CandidateCVDocumentRecord,
     CandidateRecord,
     CandidateScreeningRecord,
+    InterviewRecord,
     InterviewScheduleRecord,
+    InterviewScheduleReservationRecord,
     RecruitmentApplicationRecord,
     RecruitmentCampaignExecutionRecord,
     RecruitmentCampaignExecutionStepRecord,
@@ -177,6 +179,9 @@ class CandidateApplicationService:
                 now = datetime.now(UTC)
                 try:
                     with SessionLocal.begin() as session:
+                        cls._load_submission_target(
+                            session, campaign_id, context, for_update=True
+                        )
                         application = session.execute(
                             select(RecruitmentApplicationRecord).where(
                                 RecruitmentApplicationRecord.id == prior.id,
@@ -249,7 +254,7 @@ class CandidateApplicationService:
         try:
             with SessionLocal.begin() as session:
                 campaign, candidate = cls._load_submission_target(
-                    session, campaign_id, context
+                    session, campaign_id, context, for_update=True
                 )
                 session.add(
                     RecruitmentApplicationRecord(
@@ -362,20 +367,30 @@ class CandidateApplicationService:
 
     @staticmethod
     def _load_submission_target(
-        session, campaign_id: str, context: TenantContext
+        session,
+        campaign_id: str,
+        context: TenantContext,
+        *,
+        for_update: bool = False,
     ) -> tuple[RecruitmentCampaignRecord, CandidateRecord]:
-        campaign = session.execute(
-            select(RecruitmentCampaignRecord).where(
-                RecruitmentCampaignRecord.id == campaign_id,
-                RecruitmentCampaignRecord.organization_id == context.organization_id,
-            )
-        ).scalar_one_or_none()
+        query = select(RecruitmentCampaignRecord).where(
+            RecruitmentCampaignRecord.id == campaign_id,
+            RecruitmentCampaignRecord.organization_id == context.organization_id,
+        )
+        if for_update:
+            query = query.with_for_update()
+        campaign = session.execute(query).scalar_one_or_none()
         if campaign is None:
             raise HTTPException(status_code=404, detail="Campaign not found")
         if campaign.approval_state != "approved":
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Applications are accepted only for approved campaigns",
+            )
+        if campaign.lifecycle_state != "active":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Applications are not accepted while the campaign is paused or cancelled",
             )
         candidate = session.execute(
             select(CandidateRecord).where(
@@ -634,6 +649,7 @@ class CandidateApplicationService:
                         RecruitmentCampaignRecord.organization_id
                         == RecruitmentApplicationRecord.organization_id,
                         RecruitmentCampaignRecord.approval_state == "approved",
+                        RecruitmentCampaignRecord.lifecycle_state == "active",
                     ),
                     ~exists().where(
                         RecruitmentCampaignExecutionRecord.campaign_id
@@ -1406,12 +1422,39 @@ class CandidateApplicationService:
                     "proposed",
                     "pending_confirmation",
                     "reschedule_pending",
+                    "confirmed_internal",
                 }:
+                    completed_interview = session.execute(
+                        select(InterviewRecord.id).where(
+                            InterviewRecord.organization_id
+                            == context.organization_id,
+                            InterviewRecord.application_id == application_id,
+                            InterviewRecord.schedule_id == schedule.id,
+                        )
+                    ).scalar_one_or_none()
+                    if completed_interview is not None:
+                        interview = session.get(
+                            InterviewRecord, completed_interview
+                        )
+                        if (
+                            interview is not None
+                            and json.loads(interview.state_json).get("status")
+                            == "completed"
+                        ):
+                            continue
                     schedule.status = "cancelled"
                     schedule.cancellation_reason = "candidate_withdrawn"
                     schedule.reservation_token = None
                     schedule.version += 1
                     schedule.updated_at = now
+                    session.execute(
+                        delete(InterviewScheduleReservationRecord).where(
+                            InterviewScheduleReservationRecord.organization_id
+                            == context.organization_id,
+                            InterviewScheduleReservationRecord.schedule_id
+                            == schedule.id,
+                        )
+                    )
 
             session.add(
                 AccessAuditRecord(

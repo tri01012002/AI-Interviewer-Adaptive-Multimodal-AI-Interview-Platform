@@ -217,7 +217,11 @@ class CandidateAvailabilityService:
         try:
             with SessionLocal.begin() as session:
                 application, campaign, candidate = cls._load_target(
-                    session, campaign_id, payload.application_id, context
+                    session,
+                    campaign_id,
+                    payload.application_id,
+                    context,
+                    for_update=True,
                 )
                 RecruitmentCampaignService._assert_authorized(campaign, context)
                 cls._assert_eligible(application, campaign)
@@ -414,9 +418,17 @@ class CandidateAvailabilityService:
                     status_code=409, detail="Availability request is no longer open"
                 )
             application, campaign, _ = cls._load_target(
-                session, record.campaign_id, record.application_id, context
+                session,
+                record.campaign_id,
+                record.application_id,
+                context,
+                for_update=True,
             )
-            if campaign.approval_state != "approved" or application.status != "needs_review":
+            if (
+                campaign.approval_state != "approved"
+                or campaign.lifecycle_state != "active"
+                or application.status != "needs_review"
+            ):
                 raise HTTPException(
                     status_code=409, detail="Application or campaign is no longer eligible"
                 )
@@ -585,9 +597,17 @@ class CandidateAvailabilityService:
             cls._assert_recruiter_campaign(session, record, context)
             cls._assert_request_open(record, instant)
             application, campaign, _ = cls._load_target(
-                session, record.campaign_id, record.application_id, context
+                session,
+                record.campaign_id,
+                record.application_id,
+                context,
+                for_update=True,
             )
-            if campaign.approval_state != "approved" or application.status != "needs_review":
+            if (
+                campaign.approval_state != "approved"
+                or campaign.lifecycle_state != "active"
+                or application.status != "needs_review"
+            ):
                 raise HTTPException(
                     status_code=409, detail="Application or campaign is no longer eligible"
                 )
@@ -700,6 +720,7 @@ class CandidateAvailabilityService:
                                 or_(
                                     RecruitmentApplicationRecord.status != "needs_review",
                                     RecruitmentCampaignRecord.approval_state != "approved",
+                                    RecruitmentCampaignRecord.lifecycle_state != "active",
                                 ),
                             ),
                         ),
@@ -731,6 +752,7 @@ class CandidateAvailabilityService:
                     or campaign is None
                     or application.status != "needs_review"
                     or campaign.approval_state != "approved"
+                    or campaign.lifecycle_state != "active"
                 )
                 if not expired and not ineligible:
                     continue
@@ -809,27 +831,46 @@ class CandidateAvailabilityService:
             raise HTTPException(status_code=403, detail="Recruiter access required")
 
     @classmethod
-    def _load_campaign(cls, session, campaign_id: str, organization_id: str):
-        campaign = session.execute(
-            select(RecruitmentCampaignRecord).where(
-                RecruitmentCampaignRecord.id == campaign_id,
-                RecruitmentCampaignRecord.organization_id == organization_id,
-            )
-        ).scalar_one_or_none()
+    def _load_campaign(
+        cls, session, campaign_id: str, organization_id: str, *, for_update: bool = False
+    ):
+        query = select(RecruitmentCampaignRecord).where(
+            RecruitmentCampaignRecord.id == campaign_id,
+            RecruitmentCampaignRecord.organization_id == organization_id,
+        )
+        if for_update:
+            query = query.with_for_update()
+        campaign = session.execute(query).scalar_one_or_none()
         if campaign is None:
             raise HTTPException(status_code=404, detail="Campaign not found")
         return campaign
 
     @classmethod
-    def _load_target(cls, session, campaign_id: str, application_id: str, context: TenantContext):
+    def _load_target(
+        cls,
+        session,
+        campaign_id: str,
+        application_id: str,
+        context: TenantContext,
+        *,
+        for_update: bool = False,
+    ):
+        campaign = cls._load_campaign(
+            session,
+            campaign_id,
+            context.organization_id,
+            for_update=for_update,
+        )
+        application_query = select(RecruitmentApplicationRecord).where(
+            RecruitmentApplicationRecord.id == application_id,
+            RecruitmentApplicationRecord.campaign_id == campaign_id,
+            RecruitmentApplicationRecord.organization_id == context.organization_id,
+        )
+        if for_update:
+            application_query = application_query.with_for_update()
         application = session.execute(
-            select(RecruitmentApplicationRecord).where(
-                RecruitmentApplicationRecord.id == application_id,
-                RecruitmentApplicationRecord.campaign_id == campaign_id,
-                RecruitmentApplicationRecord.organization_id == context.organization_id,
-            )
+            application_query
         ).scalar_one_or_none()
-        campaign = cls._load_campaign(session, campaign_id, context.organization_id)
         if application is None:
             raise HTTPException(status_code=404, detail="Application not found")
         candidate = session.execute(
@@ -858,7 +899,11 @@ class CandidateAvailabilityService:
     def _assert_eligible(
         application: RecruitmentApplicationRecord, campaign: RecruitmentCampaignRecord
     ) -> None:
-        if campaign.approval_state != "approved" or application.status != "needs_review":
+        if (
+            campaign.approval_state != "approved"
+            or campaign.lifecycle_state != "active"
+            or application.status != "needs_review"
+        ):
             raise HTTPException(
                 status_code=409,
                 detail="Application or campaign is not eligible for availability collection",

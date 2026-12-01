@@ -279,7 +279,7 @@ def test_approval_snapshots_objective_and_material_change_requires_reapproval(
         assert history[0].objective_version == 2
 
 
-def test_progress_requires_explicit_authorized_hires_and_respects_deadline(
+def test_progress_rejects_hires_without_completed_interviews(
     client: TestClient,
 ):
     tenant = create_tenant(client)
@@ -338,25 +338,12 @@ def test_progress_requires_explicit_authorized_hires_and_respects_deadline(
     accepted = client.post(
         outcome_url, json=outcome_payload, headers=admin_headers
     )
-    assert accepted.status_code == 201, accepted.text
+    assert accepted.status_code == 409, accepted.text
+    assert "A completed interview is required" in accepted.text
     after_one = client.get(progress_url, headers=recruiter_headers).json()
-    assert after_one["qualifying_hires"] == 1
+    assert after_one["qualifying_hires"] == 0
     assert after_one["objective_status"] == "active"
-    assert after_one["remaining_hires"] == 1
-
-    second = client.post(
-        f"/api/v1/recruitment-campaigns/{campaign_id}/applications/"
-        f"{application_ids[1]}/outcome",
-        json={
-            **outcome_payload,
-            "idempotency_key": f"hire-{uuid4()}",
-        },
-        headers=admin_headers,
-    )
-    assert second.status_code == 201, second.text
-    completed = client.get(progress_url, headers=recruiter_headers).json()
-    assert completed["objective_status"] == "target_achieved"
-    assert completed["qualifying_hires"] == 2
+    assert after_one["remaining_hires"] == 2
 
 
 def test_insufficient_hires_after_deadline_is_not_marked_complete(client: TestClient):

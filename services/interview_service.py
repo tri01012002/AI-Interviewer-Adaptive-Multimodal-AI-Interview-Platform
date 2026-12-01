@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
@@ -34,6 +35,7 @@ from services.database import (
     InterviewCriterionAssessmentRecord,
     InterviewRecord,
     InterviewScheduleRecord,
+    InterviewTurnRecord,
     RecruitmentApplicationRecord,
     RecruitmentCampaignHiringOutcomeRecord,
     RecruitmentCampaignRecord,
@@ -61,6 +63,14 @@ class InterviewConflictError(RuntimeError):
     """Raised when a turn ID is reused with a different answer payload."""
 
 
+class _TurnCommitConflict(InterviewConflictError):
+    """Raised when interview state changes before a turn can be committed."""
+
+
+class _StaleEvaluationConflict(RuntimeError):
+    """Signals a conflict whose stale evaluation state must be committed."""
+
+
 class CampaignInterviewNotReadyError(RuntimeError):
     """Raised when a campaign interview is not eligible to start."""
 
@@ -79,6 +89,31 @@ class InterviewEvaluationError(RuntimeError):
 
 class InterviewContextUnavailableError(RuntimeError):
     """Raised when tenant-scoped retrieval cannot run safely for an interview."""
+
+
+@contextmanager
+def _evaluation_finalization_transaction(interview_id: str, organization_id: str):
+    try:
+        with SessionLocal.begin() as session:
+            yield session
+    except _StaleEvaluationConflict as exc:
+        with SessionLocal.begin() as session:
+            interview = session.execute(
+                select(InterviewRecord)
+                .where(
+                    InterviewRecord.id == interview_id,
+                    InterviewRecord.organization_id == organization_id,
+                )
+                .with_for_update()
+            ).scalar_one_or_none()
+            if interview is not None and interview.evaluation_status != "finalized":
+                state = json.loads(interview.state_json)
+                if not state.get("personal_data_erased"):
+                    interview.evaluation_status = "stale"
+                    state["evaluation_status"] = "stale"
+                    interview.state_json = json.dumps(state)
+                    interview.updated_at = datetime.now(UTC)
+        raise InterviewConflictError(str(exc)) from exc
 
 
 class InterviewService:
@@ -276,22 +311,29 @@ class InterviewService:
         owner_user_id: str,
         organization_id: str,
     ) -> tuple[CandidateRecord, RecruitmentCampaignRecord]:
+        campaign = session.execute(
+            select(RecruitmentCampaignRecord)
+            .where(
+                RecruitmentCampaignRecord.id == campaign_id,
+                RecruitmentCampaignRecord.organization_id == organization_id,
+            )
+            .with_for_update()
+        ).scalar_one_or_none()
         application = session.execute(
-            select(RecruitmentApplicationRecord).where(
+            select(RecruitmentApplicationRecord)
+            .where(
                 RecruitmentApplicationRecord.id == application_id,
                 RecruitmentApplicationRecord.campaign_id == campaign_id,
                 RecruitmentApplicationRecord.organization_id == organization_id,
             )
-        ).scalar_one_or_none()
-        campaign = session.execute(
-            select(RecruitmentCampaignRecord).where(
-                RecruitmentCampaignRecord.id == campaign_id,
-                RecruitmentCampaignRecord.organization_id == organization_id,
-            )
+            .with_for_update()
         ).scalar_one_or_none()
         if application is None or campaign is None:
             raise InterviewNotFoundError(application_id)
-        if not RecruitmentCampaignService.approval_is_current(campaign):
+        if not RecruitmentCampaignService.approval_is_current(campaign) and not (
+            campaign.lifecycle_state == "completed"
+            and RecruitmentCampaignService.target_is_achieved(session, campaign)
+        ):
             raise CampaignInterviewNotReadyError("Campaign approval is no longer current")
         if application.status != "needs_review" or application.review_status != "reviewed":
             raise CampaignInterviewNotReadyError(
@@ -545,7 +587,26 @@ class InterviewService:
         if not normalized_reason:
             raise ValueError("A finalization reason is required")
         now = datetime.now(UTC)
-        with SessionLocal.begin() as session:
+        with _evaluation_finalization_transaction(
+            interview_id, organization_id
+        ) as session:
+            campaign_id = session.execute(
+                select(InterviewRecord.campaign_id).where(
+                    InterviewRecord.id == interview_id,
+                    InterviewRecord.organization_id == organization_id,
+                )
+            ).scalar_one_or_none()
+            campaign = None
+            if campaign_id is not None:
+                campaign = session.execute(
+                    select(RecruitmentCampaignRecord)
+                    .where(
+                        RecruitmentCampaignRecord.id == campaign_id,
+                        RecruitmentCampaignRecord.organization_id
+                        == organization_id,
+                    )
+                    .with_for_update()
+                ).scalar_one_or_none()
             interview = session.execute(
                 select(InterviewRecord)
                 .where(
@@ -573,6 +634,37 @@ class InterviewService:
                 raise InterviewConflictError(
                     "Stale interview evaluation cannot be finalized"
                 )
+            if interview.campaign_id is not None:
+                if (
+                    campaign is None
+                    or not RecruitmentCampaignService.approval_is_current(campaign)
+                    or interview.objective_version
+                    != campaign.approved_objective_version
+                    or interview.plan_version
+                    != campaign.approved_plan_version
+                ):
+                    raise _StaleEvaluationConflict(
+                        "Interview evaluation is stale and cannot be finalized"
+                    )
+                try:
+                    snapshot_rubric = json.loads(
+                        interview.rubric_snapshot_json or "[]"
+                    )
+                    current_rubric = json.loads(
+                        campaign.competency_rubric_json or "[]"
+                    )
+                except (TypeError, json.JSONDecodeError):
+                    snapshot_rubric = None
+                    current_rubric = None
+                if (
+                    snapshot_rubric is None
+                    or current_rubric is None
+                    or json.dumps(snapshot_rubric, sort_keys=True)
+                    != json.dumps(current_rubric, sort_keys=True)
+                ):
+                    raise _StaleEvaluationConflict(
+                        "Interview evaluation rubric is stale and cannot be finalized"
+                    )
             if state.get("status") != "completed":
                 raise InterviewConflictError(
                     "Interview must be completed before evaluation is finalized"
@@ -764,6 +856,36 @@ class InterviewService:
                 )
                 if interview is None:
                     raise InterviewNotFoundError(interview_id)
+                if interview.application_id is not None:
+                    application = session.execute(
+                        select(RecruitmentApplicationRecord).where(
+                            RecruitmentApplicationRecord.id
+                            == interview.application_id,
+                            RecruitmentApplicationRecord.organization_id
+                            == organization_id,
+                        )
+                    ).scalar_one_or_none()
+                    campaign = (
+                        session.execute(
+                            select(RecruitmentCampaignRecord).where(
+                                RecruitmentCampaignRecord.id
+                                == interview.campaign_id,
+                                RecruitmentCampaignRecord.organization_id
+                                == organization_id,
+                            )
+                        ).scalar_one_or_none()
+                        if interview.campaign_id is not None
+                        else None
+                    )
+                    if (
+                        application is None
+                        or application.status in {"withdrawn", "cancelled", "failed"}
+                        or campaign is None
+                        or campaign.lifecycle_state != "active"
+                    ):
+                        raise InterviewConflictError(
+                            "Interview is blocked by application or campaign cancellation"
+                        )
                 existing_turn = self.turns.get_by_client_id(session, interview_id, turn_id)
                 if existing_turn is not None:
                     if not self._claim_existing_turn(existing_turn, answer):
@@ -834,7 +956,18 @@ class InterviewService:
                 if persisted_turn is None:
                     raise InterviewNotFoundError(interview_id)
                 state = self._state(interview)
+                expected_state_json = interview.state_json
                 if self.evaluations.has_assessment(session, interview_id, persisted_turn.id):
+                    self._require_turn_commit_scope_is_current(
+                        session,
+                        interview,
+                        persisted_turn,
+                        answer,
+                        expected_state_json,
+                        user_id,
+                        role,
+                        organization_id,
+                    )
                     if persisted_turn.status == TurnStatus.PROCESSING:
                         self.turns.transition(persisted_turn, TurnStatus.COMPLETED)
                     return state
@@ -875,7 +1008,6 @@ class InterviewService:
                     raise InterviewEvaluationError(
                         "Answer evaluation is unavailable; retry this turn."
                     ) from exc
-                persisted_turn.question_id = asked_question.id if asked_question is not None else None
                 graph_state = dict(state)
                 graph_state["questions_asked"] = [item.question_text for item in asked_questions]
                 updated_state = self.agent.handle_answer(
@@ -897,6 +1029,19 @@ class InterviewService:
                     updated_state.get("position", ""),
                     updated_state.get("skills", {}),
                 )
+                self._require_turn_commit_scope_is_current(
+                    session,
+                    interview,
+                    persisted_turn,
+                    answer,
+                    expected_state_json,
+                    user_id,
+                    role,
+                    organization_id,
+                )
+                persisted_turn.question_id = (
+                    asked_question.id if asked_question is not None else None
+                )
                 question_id = asked_question.id if asked_question is not None else None
                 self.evaluations.save_result(session, interview_id, persisted_turn, question_id, result)
                 updated_state["evaluation"] = evaluation
@@ -905,7 +1050,7 @@ class InterviewService:
                 updated_state["updated_at"] = datetime.now(UTC).isoformat()
                 self.interviews.save_state(session, interview, updated_state, persisted_turn)
                 return updated_state
-        except Exception:
+        except Exception as exc:
             with SessionLocal.begin() as session:
                 interview = self.interviews.get_authorized(
                     session, interview_id, user_id or "", role, organization_id
@@ -915,10 +1060,124 @@ class InterviewService:
                         session, interview_id, turn_id
                     )
                     if failed_turn is not None and failed_turn.status == TurnStatus.PROCESSING:
-                        self.turns.transition(
-                            failed_turn, TurnStatus.FAILED_RETRYABLE
+                        target = (
+                            TurnStatus.FAILED_FINAL
+                            if isinstance(exc, _TurnCommitConflict)
+                            else TurnStatus.FAILED_RETRYABLE
                         )
+                        self.turns.transition(failed_turn, target)
             raise
+
+    def _require_turn_commit_scope_is_current(
+        self,
+        session,
+        interview: InterviewRecord,
+        turn: InterviewTurnRecord,
+        answer: str,
+        expected_state_json: str,
+        user_id: str | None,
+        role: str,
+        organization_id: str,
+    ) -> None:
+        if not self._turn_commit_scope_is_current(
+            session,
+            interview,
+            turn,
+            answer,
+            expected_state_json,
+            user_id,
+            role,
+            organization_id,
+        ):
+            raise _TurnCommitConflict(
+                "Interview changed while the answer was being processed"
+            )
+
+    def _turn_commit_scope_is_current(
+        self,
+        session,
+        interview: InterviewRecord,
+        turn: InterviewTurnRecord,
+        answer: str,
+        expected_state_json: str,
+        user_id: str | None,
+        role: str,
+        organization_id: str,
+    ) -> bool:
+        campaign = None
+        if interview.campaign_id is not None:
+            campaign = session.execute(
+                select(RecruitmentCampaignRecord)
+                .where(
+                    RecruitmentCampaignRecord.id == interview.campaign_id,
+                    RecruitmentCampaignRecord.organization_id == organization_id,
+                )
+                .with_for_update()
+            ).scalar_one_or_none()
+            if campaign is None or campaign.lifecycle_state != "active":
+                return False
+
+        application = None
+        if interview.application_id is not None:
+            application_query = select(RecruitmentApplicationRecord).where(
+                RecruitmentApplicationRecord.id == interview.application_id,
+                RecruitmentApplicationRecord.organization_id == organization_id,
+            )
+            if interview.campaign_id is not None:
+                application_query = application_query.where(
+                    RecruitmentApplicationRecord.campaign_id
+                    == interview.campaign_id
+                )
+            application = session.execute(
+                application_query.with_for_update()
+            ).scalar_one_or_none()
+            if application is None or application.status in {
+                "withdrawn",
+                "cancelled",
+                "failed",
+            }:
+                return False
+
+        current_interview = session.execute(
+            select(InterviewRecord)
+            .where(
+                InterviewRecord.id == interview.id,
+                InterviewRecord.organization_id == organization_id,
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none()
+        if (
+            current_interview is None
+            or self.interviews.get_authorized(
+                session,
+                interview.id,
+                user_id or "",
+                role,
+                organization_id,
+            )
+            is None
+            or current_interview.campaign_id != interview.campaign_id
+            or current_interview.application_id != interview.application_id
+            or current_interview.state_json != expected_state_json
+            or self._state(current_interview).get("status") != "active"
+        ):
+            return False
+
+        current_turn = session.execute(
+            select(InterviewTurnRecord)
+            .where(
+                InterviewTurnRecord.interview_id == interview.id,
+                InterviewTurnRecord.turn_id == turn.turn_id,
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none()
+        return (
+            current_turn is not None
+            and current_turn.status == TurnStatus.PROCESSING
+            and current_turn.candidate_answer == answer
+        )
 
     def _retrieve_graph_context(self, state: dict[str, Any]) -> str:
         organization_id = state.get("organization_id")

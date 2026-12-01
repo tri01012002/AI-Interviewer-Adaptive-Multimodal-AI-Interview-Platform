@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select
+from sqlalchemy.exc import OperationalError
 
 from apps.api.main import app
 from config import settings
@@ -21,16 +22,22 @@ from services.database import (
     CandidateAvailabilityRequestRecord,
     CandidateCommunicationEventRecord,
     CandidateCommunicationRecord,
+    InterviewAssessmentRecord,
     InterviewCriterionAssessmentRecord,
     InterviewRecord,
     InterviewScheduleEventRecord,
     InterviewScheduleRecord,
+    InterviewScheduleReservationRecord,
+    InterviewTurnRecord,
     RecruitmentApplicationRecord,
     RecruitmentCampaignExecutionRecord,
+    RecruitmentCampaignHiringOutcomeRecord,
     RecruitmentCampaignRecord,
     SessionLocal,
 )
+from services.interview_service import InterviewService
 from services.recruitment_campaign_orchestrator import RecruitmentCampaignOrchestrator
+from services.recruitment_campaign_service import RecruitmentCampaignService
 from services.recruitment_campaign_worker import RecruitmentCampaignWorker
 from services.report_service import ReportService
 from services.tenant_authorization import TenantContext
@@ -394,6 +401,18 @@ def _wake_execution(campaign_id: str) -> str:
         return execution.id
 
 
+def _finish_cancellation(campaign_id: str) -> None:
+    for _ in range(64):
+        RecruitmentCampaignService.process_cancellation_once(limit=1)
+        with SessionLocal() as session:
+            campaign = session.get(RecruitmentCampaignRecord, campaign_id)
+            assert campaign is not None
+            if campaign.cancellation_propagation_status == "completed":
+                return
+            assert campaign.cancellation_propagation_status != "failed"
+    raise AssertionError("Campaign cancellation propagation did not complete")
+
+
 def _setup_offline_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(settings, "CV_STORAGE_PATH", str(tmp_path))
     monkeypatch.setattr(settings, "EMAIL_PROVIDER", "offline_simulation")
@@ -495,7 +514,33 @@ def test_approved_campaign_recovers_across_intake_to_explicit_hiring_outcomes(
     assert first_progress["work_status"] == "pending"
     assert first_progress["handoffs"]["waiting_on"] == "recruiter_or_authorized_reviewer"
 
-    _record_hire(client, tenant, campaign_id, first_application)
+    first_outcome = _record_hire(client, tenant, campaign_id, first_application)
+    replayed_outcome = client.post(
+        f"/api/v1/recruitment-campaigns/{campaign_id}/applications/"
+        f"{first_application}/outcome",
+        json={
+            "outcome": "hired",
+            "criteria_satisfied": True,
+            "idempotency_key": f"hire-{first_application[:20]}",
+            "reason": "Administrator confirmed the approved hiring criteria.",
+        },
+        headers=tenant_headers(tenant.org_admin_headers, tenant.organization_id),
+    )
+    assert replayed_outcome.status_code == 201, replayed_outcome.text
+    assert replayed_outcome.json()["id"] == first_outcome["id"]
+    with SessionLocal() as session:
+        assert session.scalar(
+            select(func.count(RecruitmentCampaignHiringOutcomeRecord.id)).where(
+                RecruitmentCampaignHiringOutcomeRecord.idempotency_key
+                == f"hire-{first_application[:20]}"
+            )
+        ) == 1
+        assert session.scalar(
+            select(func.count(CandidateCommunicationRecord.id)).where(
+                CandidateCommunicationRecord.idempotency_key
+                == f"outcome:{first_outcome['id']}"
+            )
+        ) == 1
     intermediate = client.get(
         f"/api/v1/recruitment-campaigns/{campaign_id}/progress",
         headers=tenant_headers(tenant.recruiter_headers, tenant.organization_id),
@@ -550,6 +595,32 @@ def test_approved_campaign_recovers_across_intake_to_explicit_hiring_outcomes(
             assert communication.delivery_status == "simulated"
             assert communication.sent_at is None
 
+    with SessionLocal() as session:
+        outcome_communication = session.execute(
+            select(CandidateCommunicationRecord).where(
+                CandidateCommunicationRecord.application_id == second_application,
+                CandidateCommunicationRecord.idempotency_key.like("outcome:%"),
+            )
+        ).scalar_one()
+        assert outcome_communication.status == "draft"
+        outcome_communication_id = outcome_communication.id
+    submitted_outcome = client.post(
+        f"/api/v1/candidate-communications/{outcome_communication_id}/submit",
+        headers=tenant_headers(tenant.recruiter_headers, tenant.organization_id),
+    )
+    assert submitted_outcome.status_code == 200, submitted_outcome.text
+    approved_outcome = client.post(
+        f"/api/v1/candidate-communications/{outcome_communication_id}/approve",
+        headers=tenant_headers(tenant.org_admin_headers, tenant.organization_id),
+    )
+    assert approved_outcome.status_code == 200, approved_outcome.text
+    assert outcome_communication_id in CandidateCommunicationService.discover_eligible(10)
+    delivered_outcome = CandidateCommunicationService.process_dispatched(
+        outcome_communication_id
+    )
+    assert delivered_outcome is not None
+    assert delivered_outcome.status == "simulated"
+
 
 def test_missing_and_invalid_automation_policy_produces_actionable_waiting_states(
     client: TestClient,
@@ -559,7 +630,6 @@ def test_missing_and_invalid_automation_policy_produces_actionable_waiting_state
     _setup_offline_env(monkeypatch, tmp_path)
     tenant = create_tenant(client)
     _, candidate_headers, _, _ = create_candidate_through_invitation(client, tenant)
-
     campaign_id = create_approved_campaign(client, tenant, campaign_automation=None)
     execution = RecruitmentCampaignOrchestrator.start(
         campaign_id,
@@ -1250,6 +1320,7 @@ def test_campaign_pause_resume_and_cancel_are_idempotent(
     assert cancelled.status_code == 200
     assert cancelled.json()["lifecycle_state"] == "cancelled"
     assert cancelled.json()["approval_state"] == "rejected"
+    assert cancelled.json()["cancellation_propagation_status"] == "pending"
 
     replayed_cancel = client.post(
         f"/api/v1/recruitment-campaigns/{campaign_id}/lifecycle",
@@ -1262,3 +1333,494 @@ def test_campaign_pause_resume_and_cancel_are_idempotent(
     )
     assert replayed_cancel.status_code == 200
     assert replayed_cancel.json()["lifecycle_state"] == "cancelled"
+
+
+def test_campaign_cancellation_stops_active_application_and_releases_schedule(
+    client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _setup_offline_env(monkeypatch, tmp_path)
+    tenant = create_tenant(client)
+    _, first_candidate_headers, _, _ = create_candidate_through_invitation(
+        client, tenant
+    )
+    _, second_candidate_headers, _, _ = create_candidate_through_invitation(
+        client, tenant
+    )
+    _, withdrawn_candidate_headers, _, _ = create_candidate_through_invitation(
+        client, tenant
+    )
+    campaign_id = create_approved_campaign(
+        client,
+        tenant,
+        campaign_automation={
+            "response_deadline": (datetime.now(UTC) + timedelta(days=2)).isoformat(),
+            "interview_duration_minutes": 30,
+            "timezone_name": "Asia/Ho_Chi_Minh",
+            "proposed_windows": [
+                {
+                    "start": start.isoformat(),
+                    "end": (start + timedelta(minutes=30)).isoformat(),
+                }
+                for start in _future_local_slots(count=2)
+            ],
+            "interviewer_user_id": tenant.recruiter["id"],
+            "exclusive_resources": [],
+        },
+    )
+    RecruitmentCampaignOrchestrator.start(
+        campaign_id,
+        TenantContext(
+            actor_user_id=tenant.recruiter["id"],
+            organization_id=tenant.organization_id,
+            role="recruiter",
+        ),
+    )
+    first_application_id, _, first_schedule = _prepare_candidate_with_worker(
+        client, tenant, campaign_id, first_candidate_headers, slot_index=0
+    )
+    first_interview_id, _ = _complete_candidate_interview(
+        client,
+        tenant,
+        campaign_id,
+        first_application_id,
+        first_schedule,
+        first_candidate_headers,
+    )
+    _record_hire(client, tenant, campaign_id, first_application_id)
+
+    application_id, _, schedule = _prepare_candidate_with_worker(
+        client, tenant, campaign_id, second_candidate_headers, slot_index=1
+    )
+    draft = client.post(
+        f"/api/v1/recruitment-applications/{application_id}/communications",
+        json={
+            "template_type": "status_update",
+            "idempotency_key": "pending-campaign-cancellation",
+        },
+        headers=tenant_headers(tenant.recruiter_headers, tenant.organization_id),
+    )
+    assert draft.status_code == 201, draft.text
+    communication_id = draft.json()["id"]
+    submitted = client.post(
+        f"/api/v1/candidate-communications/{communication_id}/submit",
+        headers=tenant_headers(tenant.recruiter_headers, tenant.organization_id),
+    )
+    assert submitted.status_code == 200, submitted.text
+    assert submitted.json()["status"] == "awaiting_approval"
+    withdrawn_upload = submit_cv(
+        client,
+        tenant,
+        withdrawn_candidate_headers,
+        campaign_id,
+        make_docx("Synthetic candidate who withdraws before cancellation."),
+    )
+    assert withdrawn_upload.status_code == 202, withdrawn_upload.text
+    withdrawn_application_id = withdrawn_upload.json()["id"]
+    withdrawn = client.post(
+        f"/api/v1/recruitment-applications/{withdrawn_application_id}/withdraw",
+        json={"reason": "Synthetic candidate withdraws before cancellation."},
+        headers=tenant_headers(
+            withdrawn_candidate_headers, tenant.organization_id
+        ),
+    )
+    assert withdrawn.status_code == 200, withdrawn.text
+    assert withdrawn.json()["status"] == "withdrawn"
+
+    cancelled = client.post(
+        f"/api/v1/recruitment-campaigns/{campaign_id}/lifecycle",
+        json={
+            "action": "cancel",
+            "idempotency_key": "campaign-cancel-active-application",
+            "reason": "Campaign cancelled during synthetic test.",
+        },
+        headers=tenant_headers(tenant.org_admin_headers, tenant.organization_id),
+    )
+    assert cancelled.status_code == 200, cancelled.text
+    assert cancelled.json()["cancellation_propagation_status"] == "pending"
+    assert application_id not in CandidateApplicationService.discover_eligible(1000)
+    assert communication_id not in CandidateCommunicationService.discover_eligible(1000)
+    blocked_start = client.post(
+        f"/api/v1/interview/campaigns/{campaign_id}/applications/"
+        f"{application_id}/start",
+        json={"schedule_id": schedule["id"], "mode": "text"},
+        headers=tenant_headers(second_candidate_headers, tenant.organization_id),
+    )
+    assert blocked_start.status_code == 409, blocked_start.text
+    blocked_draft = client.post(
+        f"/api/v1/recruitment-applications/{application_id}/communications",
+        json={
+            "template_type": "status_update",
+            "idempotency_key": "draft-after-campaign-cancellation",
+        },
+        headers=tenant_headers(tenant.recruiter_headers, tenant.organization_id),
+    )
+    assert blocked_draft.status_code == 409, blocked_draft.text
+
+    monkeypatch.setattr(RecruitmentCampaignService, "CANCELLATION_BATCH_SIZE", 1)
+    with SessionLocal() as session:
+        ordered_application_ids = list(
+            session.execute(
+                select(RecruitmentApplicationRecord.id)
+                .where(RecruitmentApplicationRecord.campaign_id == campaign_id)
+                .order_by(RecruitmentApplicationRecord.id)
+            ).scalars()
+        )
+        assert len(ordered_application_ids) == 3
+        assert session.get(
+            RecruitmentApplicationRecord, application_id
+        ).status == "needs_review"
+
+    original_cancel_applications = (
+        RecruitmentCampaignService._cancel_applications_page
+    )
+
+    def fail_after_application_update(session, campaign, cursor, now):
+        original_cancel_applications(session, campaign, cursor, now)
+        raise OperationalError("injected batch failure", {}, RuntimeError("transient"))
+
+    monkeypatch.setattr(
+        RecruitmentCampaignService,
+        "_cancel_applications_page",
+        staticmethod(fail_after_application_update),
+    )
+    assert RecruitmentCampaignService.process_cancellation_once(limit=1) == 1
+    with SessionLocal() as session:
+        application = session.get(RecruitmentApplicationRecord, application_id)
+        campaign = session.get(RecruitmentCampaignRecord, campaign_id)
+        assert application is not None and application.status == "needs_review"
+        assert campaign is not None
+        assert campaign.cancellation_propagation_status == "pending"
+        assert campaign.cancellation_propagation_error_code == "database_error"
+        assert campaign.cancellation_propagation_cursor is None
+
+    monkeypatch.setattr(
+        RecruitmentCampaignService,
+        "_cancel_applications_page",
+        original_cancel_applications,
+    )
+    with SessionLocal.begin() as session:
+        campaign = session.get(RecruitmentCampaignRecord, campaign_id)
+        campaign.cancellation_propagation_available_at = datetime.now(UTC)
+
+    original_process_batch = RecruitmentCampaignService._process_cancellation_batch
+
+    def crash_after_claim(campaign_id, lease_token, now):
+        raise RuntimeError("simulated worker crash")
+
+    monkeypatch.setattr(
+        RecruitmentCampaignService,
+        "_process_cancellation_batch",
+        staticmethod(crash_after_claim),
+    )
+    with pytest.raises(RuntimeError, match="simulated worker crash"):
+        RecruitmentCampaignService.process_cancellation_once(limit=1)
+    with SessionLocal.begin() as session:
+        campaign = session.get(RecruitmentCampaignRecord, campaign_id)
+        assert campaign is not None
+        assert campaign.cancellation_propagation_status == "processing"
+        campaign.cancellation_propagation_lease_expires_at = (
+            datetime.now(UTC) - timedelta(seconds=1)
+        )
+    monkeypatch.setattr(
+        RecruitmentCampaignService,
+        "_process_cancellation_batch",
+        original_process_batch,
+    )
+    assert RecruitmentCampaignService.process_cancellation_once(limit=1) == 1
+    with SessionLocal() as session:
+        campaign = session.get(RecruitmentCampaignRecord, campaign_id)
+        assert campaign is not None
+        assert campaign.cancellation_propagation_status == "pending"
+        assert campaign.cancellation_propagation_phase == "applications"
+        assert campaign.cancellation_propagation_cursor == ordered_application_ids[0]
+        assert session.scalar(
+            select(func.count(RecruitmentApplicationRecord.id)).where(
+                RecruitmentApplicationRecord.campaign_id == campaign_id,
+                RecruitmentApplicationRecord.status == "cancelled",
+            )
+        ) <= 1
+
+    _finish_cancellation(campaign_id)
+
+    with SessionLocal() as session:
+        application = session.get(RecruitmentApplicationRecord, application_id)
+        communication = session.get(CandidateCommunicationRecord, communication_id)
+        persisted_schedule = session.get(InterviewScheduleRecord, schedule["id"])
+        execution = session.execute(
+            select(RecruitmentCampaignExecutionRecord).where(
+                RecruitmentCampaignExecutionRecord.campaign_id == campaign_id
+            )
+        ).scalar_one()
+        assert application is not None and application.status == "cancelled"
+        assert communication is not None and communication.status == "cancelled"
+        assert persisted_schedule is not None and persisted_schedule.status == "cancelled"
+        assert session.scalar(
+            select(func.count(InterviewScheduleReservationRecord.id)).where(
+                InterviewScheduleReservationRecord.schedule_id == schedule["id"]
+            )
+        ) == 0
+        assert execution.status == "cancelled"
+        preserved_application = session.get(
+            RecruitmentApplicationRecord, first_application_id
+        )
+        preserved_interview = session.get(InterviewRecord, first_interview_id)
+        preserved_outcome = session.execute(
+            select(RecruitmentCampaignHiringOutcomeRecord).where(
+                RecruitmentCampaignHiringOutcomeRecord.application_id
+                == first_application_id
+            )
+        ).scalar_one()
+        assert (
+            preserved_application is not None
+            and preserved_application.status == "needs_review"
+        )
+        assert preserved_interview is not None
+        assert json.loads(preserved_interview.state_json)["status"] == "completed"
+        assert preserved_interview.evaluation_status == "finalized"
+        assert preserved_outcome.outcome == "hired"
+        campaign = session.get(RecruitmentCampaignRecord, campaign_id)
+        assert campaign is not None
+        assert campaign.cancellation_propagation_status == "completed"
+        withdrawn_application = session.get(
+            RecruitmentApplicationRecord, withdrawn_application_id
+        )
+        assert (
+            withdrawn_application is not None
+            and withdrawn_application.status == "withdrawn"
+        )
+
+
+def test_inflight_turn_cannot_restore_interview_after_campaign_cancellation(
+    client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _setup_offline_env(monkeypatch, tmp_path)
+    tenant = create_tenant(client)
+    _, candidate_headers, _, _ = create_candidate_through_invitation(client, tenant)
+    campaign_id = create_approved_campaign(
+        client,
+        tenant,
+        campaign_automation={
+            "response_deadline": (datetime.now(UTC) + timedelta(days=2)).isoformat(),
+            "interview_duration_minutes": 30,
+            "timezone_name": "Asia/Ho_Chi_Minh",
+            "proposed_windows": [
+                {
+                    "start": start.isoformat(),
+                    "end": (start + timedelta(minutes=30)).isoformat(),
+                }
+                for start in _future_local_slots(count=1)
+            ],
+            "interviewer_user_id": tenant.recruiter["id"],
+            "exclusive_resources": [],
+        },
+    )
+    RecruitmentCampaignOrchestrator.start(
+        campaign_id,
+        TenantContext(
+            actor_user_id=tenant.recruiter["id"],
+            organization_id=tenant.organization_id,
+            role="recruiter",
+        ),
+    )
+    application_id, _, schedule = _prepare_candidate_with_worker(
+        client, tenant, campaign_id, candidate_headers, slot_index=0
+    )
+    candidate_request_headers = tenant_headers(
+        candidate_headers, tenant.organization_id
+    )
+    started = client.post(
+        f"/api/v1/interview/campaigns/{campaign_id}/applications/"
+        f"{application_id}/start",
+        json={"schedule_id": schedule["id"], "mode": "text"},
+        headers=candidate_request_headers,
+    )
+    assert started.status_code == 200, started.text
+    interview_id = started.json()["interview_id"]
+
+    original_process_turn = InterviewService._process_turn
+
+    def cancel_after_turn_claim(
+        service,
+        processing_interview_id,
+        answer,
+        turn_id,
+        user_id,
+        role,
+        organization_id,
+    ):
+        with SessionLocal.begin() as session:
+            campaign = session.execute(
+                select(RecruitmentCampaignRecord).where(
+                    RecruitmentCampaignRecord.id == campaign_id,
+                    RecruitmentCampaignRecord.organization_id
+                    == tenant.organization_id,
+                )
+            ).scalar_one()
+            campaign.lifecycle_state = "cancelled"
+            campaign.approval_state = "rejected"
+            interview = session.get(InterviewRecord, processing_interview_id)
+            state = json.loads(interview.state_json)
+            state["status"] = "cancelled"
+            state["evaluation_status"] = "stale"
+            interview.evaluation_status = "stale"
+            interview.state_json = json.dumps(state)
+        return original_process_turn(
+            service,
+            processing_interview_id,
+            answer,
+            turn_id,
+            user_id,
+            role,
+            organization_id,
+        )
+
+    monkeypatch.setattr(
+        InterviewService,
+        "_process_turn",
+        cancel_after_turn_claim,
+    )
+    response = client.post(
+        f"/api/v1/interview/{interview_id}/answer",
+        json={
+            "turn_id": "turn-cancelled-before-commit",
+            "answer": "I delivered a synthetic Python service.",
+        },
+        headers=candidate_request_headers,
+    )
+    assert response.status_code == 409, response.text
+    with SessionLocal() as session:
+        interview = session.get(InterviewRecord, interview_id)
+        turn = session.execute(
+            select(InterviewTurnRecord).where(
+                InterviewTurnRecord.interview_id == interview_id,
+                InterviewTurnRecord.turn_id == "turn-cancelled-before-commit",
+            )
+        ).scalar_one()
+        assert interview is not None
+        assert json.loads(interview.state_json)["status"] == "cancelled"
+        assert turn.status == "failed_final"
+        assert session.scalar(
+            select(func.count(InterviewAssessmentRecord.id)).where(
+                InterviewAssessmentRecord.interview_id == interview_id,
+                InterviewAssessmentRecord.turn_id == turn.id,
+            )
+        ) == 0
+
+
+def test_stale_evaluation_conflict_is_persisted_after_rollback(
+    client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _setup_offline_env(monkeypatch, tmp_path)
+    tenant = create_tenant(client)
+    _, candidate_headers, _, _ = create_candidate_through_invitation(client, tenant)
+    campaign_id = create_approved_campaign(
+        client,
+        tenant,
+        campaign_automation={
+            "response_deadline": (datetime.now(UTC) + timedelta(days=2)).isoformat(),
+            "interview_duration_minutes": 30,
+            "timezone_name": "Asia/Ho_Chi_Minh",
+            "proposed_windows": [
+                {
+                    "start": start.isoformat(),
+                    "end": (start + timedelta(minutes=30)).isoformat(),
+                }
+                for start in _future_local_slots(count=2)
+            ],
+            "interviewer_user_id": tenant.recruiter["id"],
+            "exclusive_resources": [],
+        },
+    )
+    RecruitmentCampaignOrchestrator.start(
+        campaign_id,
+        TenantContext(
+            actor_user_id=tenant.recruiter["id"],
+            organization_id=tenant.organization_id,
+            role="recruiter",
+        ),
+    )
+    application_id, _, schedule = _prepare_candidate_with_worker(
+        client, tenant, campaign_id, candidate_headers, slot_index=0
+    )
+    interview_id, _ = _complete_candidate_interview(
+        client, tenant, campaign_id, application_id, schedule, candidate_headers
+    )
+    with SessionLocal.begin() as session:
+        interview = session.get(InterviewRecord, interview_id)
+        assert interview is not None
+        interview.objective_version += 1
+
+    response = client.post(
+        f"/api/v1/interview/{interview_id}/evaluation/finalize",
+        json={"reason": "Finalize the synthetic evaluation."},
+        headers=tenant_headers(tenant.recruiter_headers, tenant.organization_id),
+    )
+    assert response.status_code == 409
+    assert "stale" in response.text.lower()
+    with SessionLocal() as session:
+        interview = session.get(InterviewRecord, interview_id)
+        assert interview is not None
+        assert interview.evaluation_status == "stale"
+        assert json.loads(interview.state_json)["evaluation_status"] == "stale"
+
+
+def test_candidate_withdrawal_releases_confirmed_schedule_reservation(
+    client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _setup_offline_env(monkeypatch, tmp_path)
+    tenant = create_tenant(client)
+    _, candidate_headers, _, _ = create_candidate_through_invitation(client, tenant)
+    campaign_id = create_approved_campaign(
+        client,
+        tenant,
+        campaign_automation={
+            "response_deadline": (datetime.now(UTC) + timedelta(days=2)).isoformat(),
+            "interview_duration_minutes": 30,
+            "timezone_name": "Asia/Ho_Chi_Minh",
+            "proposed_windows": [
+                {
+                    "start": start.isoformat(),
+                    "end": (start + timedelta(minutes=30)).isoformat(),
+                }
+                for start in _future_local_slots(count=2)
+            ],
+            "interviewer_user_id": tenant.recruiter["id"],
+            "exclusive_resources": [],
+        },
+    )
+    RecruitmentCampaignOrchestrator.start(
+        campaign_id,
+        TenantContext(
+            actor_user_id=tenant.recruiter["id"],
+            organization_id=tenant.organization_id,
+            role="recruiter",
+        ),
+    )
+    application_id, _, schedule = _prepare_candidate_with_worker(
+        client, tenant, campaign_id, candidate_headers, slot_index=0
+    )
+
+    withdrawn = client.post(
+        f"/api/v1/recruitment-applications/{application_id}/withdraw",
+        json={"reason": "Candidate withdrew during synthetic test."},
+        headers=tenant_headers(candidate_headers, tenant.organization_id),
+    )
+    assert withdrawn.status_code == 200, withdrawn.text
+    assert withdrawn.json()["status"] == "withdrawn"
+    with SessionLocal() as session:
+        persisted_schedule = session.get(InterviewScheduleRecord, schedule["id"])
+        assert persisted_schedule is not None
+        assert persisted_schedule.status == "cancelled"
+        assert session.scalar(
+            select(func.count(InterviewScheduleReservationRecord.id)).where(
+                InterviewScheduleReservationRecord.schedule_id == schedule["id"]
+            )
+        ) == 0

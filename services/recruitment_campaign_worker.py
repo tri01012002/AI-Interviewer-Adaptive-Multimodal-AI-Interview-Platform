@@ -55,6 +55,7 @@ from services.recruitment_campaign_orchestrator import (
     CampaignExecutionResponse,
     RecruitmentCampaignOrchestrator,
 )
+from services.recruitment_campaign_service import RecruitmentCampaignService
 from services.recruitment_workflow_engine import (
     READINESS_WORKFLOW,
     RecruitmentWorkflowResponse,
@@ -295,6 +296,7 @@ class RecruitmentCampaignWorker:
         | CampaignAdvancementResponse
     ]:
         """Run one item from each available recruitment workflow."""
+        RecruitmentCampaignService.process_cancellation_once(limit=1)
         with SessionLocal() as session:
             control = session.get(RecruitmentCampaignWorkerControlRecord, CONTROL_ID)
             if control is not None and control.paused:
@@ -359,6 +361,7 @@ class RecruitmentCampaignWorker:
                 try:
                     paused = self._heartbeat()
                     self._collect_completed(active)
+                    RecruitmentCampaignService.process_cancellation_once(limit=1)
                     if not paused:
                         CandidateAvailabilityService.expire_due(limit=100)
                         InterviewSchedulingService.expire_due(limit=100)

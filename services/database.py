@@ -249,6 +249,36 @@ class RecruitmentCampaignRecord(Base):
     lifecycle_request_hash: Mapped[str | None] = mapped_column(
         String(64), nullable=True
     )
+    cancellation_propagation_status: Mapped[str | None] = mapped_column(
+        String(16), nullable=True
+    )
+    cancellation_propagation_phase: Mapped[str | None] = mapped_column(
+        String(24), nullable=True
+    )
+    cancellation_propagation_cursor: Mapped[str | None] = mapped_column(
+        String, nullable=True
+    )
+    cancellation_propagation_attempt_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    cancellation_propagation_lease_token: Mapped[str | None] = mapped_column(
+        String, nullable=True
+    )
+    cancellation_propagation_lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    cancellation_propagation_available_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    cancellation_propagation_error_code: Mapped[str | None] = mapped_column(
+        String(64), nullable=True
+    )
+    cancellation_propagation_completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    cancellation_propagation_updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC), onupdate=lambda: datetime.now(UTC), nullable=False)
 
@@ -258,10 +288,34 @@ class RecruitmentCampaignRecord(Base):
             "lifecycle_state IN ('active', 'paused', 'cancelled', 'completed')",
             name="ck_recruitment_campaigns_lifecycle_state",
         ),
+        CheckConstraint(
+            "cancellation_propagation_status IS NULL OR "
+            "cancellation_propagation_status IN "
+            "('pending', 'processing', 'completed', 'failed')",
+            name="ck_recruitment_campaigns_cancellation_status",
+        ),
+        CheckConstraint(
+            "cancellation_propagation_phase IS NULL OR "
+            "cancellation_propagation_phase IN "
+            "('applications', 'cv_documents', 'interviews', 'communications', "
+            "'availability', 'schedules', 'executions', 'execution_steps', 'completed')",
+            name="ck_recruitment_campaigns_cancellation_phase",
+        ),
+        CheckConstraint(
+            "cancellation_propagation_attempt_count >= 0",
+            name="ck_recruitment_campaigns_cancellation_attempts",
+        ),
         CheckConstraint("workflow_state IN ('brief_created', 'requirements_defined', 'job_description_ready', 'rubric_ready', 'application_form_ready', 'pending_approval', 'approved', 'rejected')", name="ck_recruitment_campaigns_workflow_state"),
         UniqueConstraint("organization_id", "id", name="uq_recruitment_campaigns_org_id"),
         Index("ix_recruitment_campaigns_org_owner", "organization_id", "owner_user_id"),
         Index("ix_recruitment_campaigns_workflow_state", "organization_id", "workflow_state", "approval_state"),
+        Index(
+            "ix_recruitment_campaigns_cancellation_dispatch",
+            "lifecycle_state",
+            "cancellation_propagation_status",
+            "cancellation_propagation_available_at",
+            "cancellation_propagation_lease_expires_at",
+        ),
     )
 
 
@@ -846,8 +900,8 @@ class CandidateCommunicationRecord(Base):
             name="ck_candidate_communications_attempts",
         ),
         CheckConstraint(
-            "delivery_status IS NULL OR delivery_status IN ('simulated', 'sent', 'delivered', "
-            "'bounced', 'permanent_failure', 'unknown')",
+            "delivery_status IS NULL OR delivery_status IN ('simulated', 'accepted', "
+            "'sent', 'delivered', 'bounced', 'permanent_failure', 'unknown')",
             name="ck_candidate_communications_delivery_status",
         ),
         CheckConstraint(

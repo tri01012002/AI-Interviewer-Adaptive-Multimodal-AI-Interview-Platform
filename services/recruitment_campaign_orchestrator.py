@@ -487,6 +487,7 @@ class RecruitmentCampaignOrchestrator(RegisteredCampaignWorkflowMixin):
                         RecruitmentApplicationRecord.status == "needs_review",
                         RecruitmentApplicationRecord.review_status == "reviewed",
                         RecruitmentCampaignRecord.approval_state == "approved",
+                        RecruitmentCampaignRecord.lifecycle_state == "active",
                         RecruitmentCampaignRecord.approved_objective_version
                         == RecruitmentCampaignRecord.objective_version,
                         RecruitmentCampaignRecord.approved_plan_version
@@ -775,6 +776,7 @@ class RecruitmentCampaignOrchestrator(RegisteredCampaignWorkflowMixin):
                 select(RecruitmentCampaignRecord.id)
                 .where(
                     RecruitmentCampaignRecord.approval_state == "approved",
+                    RecruitmentCampaignRecord.lifecycle_state == "active",
                     RecruitmentCampaignRecord.approved_objective_version
                     == RecruitmentCampaignRecord.objective_version,
                     RecruitmentCampaignRecord.approved_plan_version
@@ -798,6 +800,7 @@ class RecruitmentCampaignOrchestrator(RegisteredCampaignWorkflowMixin):
                         select(RecruitmentCampaignRecord).where(
                             RecruitmentCampaignRecord.id == campaign_id,
                             RecruitmentCampaignRecord.approval_state == "approved",
+                            RecruitmentCampaignRecord.lifecycle_state == "active",
                             RecruitmentCampaignRecord.approved_objective_version
                             == RecruitmentCampaignRecord.objective_version,
                             RecruitmentCampaignRecord.approved_plan_version
@@ -1169,6 +1172,7 @@ class RecruitmentCampaignOrchestrator(RegisteredCampaignWorkflowMixin):
                         RecruitmentCampaignRecord.organization_id
                         == RecruitmentCampaignExecutionRecord.organization_id,
                         RecruitmentCampaignRecord.approval_state == "approved",
+                        RecruitmentCampaignRecord.lifecycle_state == "active",
                         RecruitmentCampaignRecord.approved_objective_version
                         == RecruitmentCampaignRecord.objective_version,
                         RecruitmentCampaignRecord.approved_plan_version

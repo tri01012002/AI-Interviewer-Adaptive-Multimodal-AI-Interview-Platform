@@ -6,15 +6,16 @@ import hashlib
 import json
 import logging
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from string import Template
-from typing import Any, Literal, Mapping, Protocol
+from typing import Any, Literal, Protocol
 from uuid import uuid4
 
 from fastapi import HTTPException, status
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import and_, exists, or_, select, update
+from sqlalchemy import and_, exists, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from config import settings
@@ -27,6 +28,7 @@ from services.database import (
     CandidateRecord,
     RecruitmentApplicationRecord,
     RecruitmentCampaignExecutionRecord,
+    RecruitmentCampaignHiringOutcomeRecord,
     RecruitmentCampaignRecord,
     RecruitmentCampaignWorkerControlRecord,
     SessionLocal,
@@ -290,6 +292,11 @@ class CandidateCommunicationService:
                     status_code=status.HTTP_409_CONFLICT,
                     detail="Communications require an approved campaign",
                 )
+            if campaign.lifecycle_state != "active":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Communications require an active campaign",
+                )
             if application.status != "needs_review":
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
@@ -347,7 +354,7 @@ class CandidateCommunicationService:
         try:
             with SessionLocal.begin() as session:
                 current_application, current_campaign, current_candidate = cls._load_target(
-                    session, application_id, context
+                    session, application_id, context, for_update=True
                 )
                 RecruitmentCampaignService._assert_authorized(current_campaign, context)
                 if (
@@ -443,11 +450,26 @@ class CandidateCommunicationService:
         cls._require_mutation_role(context)
         now = datetime.now(UTC)
         with SessionLocal.begin() as session:
-            communication, campaign = cls._load_communication(session, communication_id, context)
+            communication, campaign = cls._load_communication(
+                session, communication_id, context, for_update=True
+            )
             RecruitmentCampaignService._assert_authorized(campaign, context)
             cls._expect_status(communication, {"draft", "awaiting_approval", "rejected"})
-            if campaign.approval_state != "approved":
+            if not cls._campaign_allows_communication(
+                session, communication, campaign
+            ):
                 raise HTTPException(status_code=409, detail="Campaign approval is no longer active")
+            application = session.execute(
+                select(RecruitmentApplicationRecord).where(
+                    RecruitmentApplicationRecord.id == communication.application_id,
+                    RecruitmentApplicationRecord.organization_id
+                    == context.organization_id,
+                )
+            ).scalar_one_or_none()
+            if application is None:
+                raise HTTPException(status_code=404, detail="Communication not found")
+            if application.status in {"withdrawn", "cancelled", "failed"}:
+                raise HTTPException(status_code=409, detail="Communication is not available for this application")
             candidate = session.execute(
                 select(CandidateRecord).where(
                     CandidateRecord.organization_id == context.organization_id,
@@ -509,11 +531,13 @@ class CandidateCommunicationService:
         now = datetime.now(UTC)
         with SessionLocal.begin() as session:
             communication, campaign = cls._load_communication(
-                session, communication_id, context
+                session, communication_id, context, for_update=True
             )
             RecruitmentCampaignService._assert_authorized(campaign, context)
             cls._expect_status(communication, "awaiting_approval")
-            if campaign.approval_state != "approved":
+            if not cls._campaign_allows_communication(
+                session, communication, campaign
+            ):
                 raise HTTPException(status_code=409, detail="Campaign approval is no longer active")
             changed = session.execute(
                 update(CandidateCommunicationRecord)
@@ -522,17 +546,14 @@ class CandidateCommunicationService:
                     CandidateCommunicationRecord.organization_id
                     == context.organization_id,
                     CandidateCommunicationRecord.status == "awaiting_approval",
-                    exists().where(
-                        RecruitmentCampaignRecord.id
-                        == CandidateCommunicationRecord.campaign_id,
-                        RecruitmentCampaignRecord.organization_id
-                        == CandidateCommunicationRecord.organization_id,
-                        RecruitmentCampaignRecord.approval_state == "approved",
+                    cls._campaign_communication_allowed_clause(),
+                    or_(
+                        cls._outcome_communication_clause(),
                         ~exists().where(
                             RecruitmentCampaignExecutionRecord.campaign_id
-                            == RecruitmentCampaignRecord.id,
+                            == CandidateCommunicationRecord.campaign_id,
                             RecruitmentCampaignExecutionRecord.organization_id
-                            == RecruitmentCampaignRecord.organization_id,
+                            == CandidateCommunicationRecord.organization_id,
                             RecruitmentCampaignExecutionRecord.workflow_type
                             == CAMPAIGN_LIFECYCLE_WORKFLOW,
                             RecruitmentCampaignExecutionRecord.status == "completed",
@@ -591,7 +612,9 @@ class CandidateCommunicationService:
         if not reason:
             raise HTTPException(status_code=422, detail="Rejection reason is required")
         with SessionLocal.begin() as session:
-            communication, campaign = cls._load_communication(session, communication_id, context)
+            communication, campaign = cls._load_communication(
+                session, communication_id, context, for_update=True
+            )
             RecruitmentCampaignService._assert_authorized(campaign, context)
             cls._expect_status(communication, "awaiting_approval")
             changed = session.execute(
@@ -636,7 +659,7 @@ class CandidateCommunicationService:
         now = datetime.now(UTC)
         with SessionLocal.begin() as session:
             communication, campaign = cls._load_communication(
-                session, communication_id, context
+                session, communication_id, context, for_update=True
             )
             RecruitmentCampaignService._assert_authorized(campaign, context)
             cls._expect_status(communication, "retryable_failure")
@@ -647,7 +670,9 @@ class CandidateCommunicationService:
                 available_at = available_at.replace(tzinfo=UTC)
             if available_at is not None and available_at > now:
                 raise HTTPException(status_code=409, detail="Communication retry backoff has not elapsed")
-            if campaign.approval_state != "approved":
+            if not cls._campaign_allows_communication(
+                session, communication, campaign
+            ):
                 raise HTTPException(status_code=409, detail="Campaign approval is no longer active")
             changed = session.execute(
                 update(CandidateCommunicationRecord)
@@ -662,21 +687,18 @@ class CandidateCommunicationService:
                         CandidateCommunicationRecord.available_at.is_(None),
                         CandidateCommunicationRecord.available_at <= now,
                     ),
-                    exists().where(
-                        RecruitmentCampaignRecord.id
-                        == CandidateCommunicationRecord.campaign_id,
-                        RecruitmentCampaignRecord.organization_id
-                        == CandidateCommunicationRecord.organization_id,
-                        RecruitmentCampaignRecord.approval_state == "approved",
-                    ),
-                    ~exists().where(
-                        RecruitmentCampaignExecutionRecord.campaign_id
-                        == CandidateCommunicationRecord.campaign_id,
-                        RecruitmentCampaignExecutionRecord.organization_id
-                        == CandidateCommunicationRecord.organization_id,
-                        RecruitmentCampaignExecutionRecord.workflow_type
-                        == CAMPAIGN_LIFECYCLE_WORKFLOW,
-                        RecruitmentCampaignExecutionRecord.status == "completed",
+                    cls._campaign_communication_allowed_clause(),
+                    or_(
+                        cls._outcome_communication_clause(),
+                        ~exists().where(
+                            RecruitmentCampaignExecutionRecord.campaign_id
+                            == CandidateCommunicationRecord.campaign_id,
+                            RecruitmentCampaignExecutionRecord.organization_id
+                            == CandidateCommunicationRecord.organization_id,
+                            RecruitmentCampaignExecutionRecord.workflow_type
+                            == CAMPAIGN_LIFECYCLE_WORKFLOW,
+                            RecruitmentCampaignExecutionRecord.status == "completed",
+                        ),
                     ),
                 )
                 .values(
@@ -713,7 +735,7 @@ class CandidateCommunicationService:
         now = datetime.now(UTC)
         with SessionLocal.begin() as session:
             communication, campaign = cls._load_communication(
-                session, communication_id, context
+                session, communication_id, context, for_update=True
             )
             RecruitmentCampaignService._assert_authorized(campaign, context)
             cls._expect_status(communication, "needs_attention")
@@ -802,7 +824,7 @@ class CandidateCommunicationService:
     ) -> CommunicationResponse:
         with SessionLocal() as session:
             communication, campaign = cls._load_communication(
-                session, communication_id, context
+                session, communication_id, context, for_update=True
             )
             if context.role == "candidate":
                 candidate = session.execute(
@@ -875,11 +897,13 @@ class CandidateCommunicationService:
         cls._require_mutation_role(context)
         with SessionLocal() as session:
             communication, campaign = cls._load_communication(
-                session, communication_id, context
+                session, communication_id, context, for_update=True
             )
             RecruitmentCampaignService._assert_authorized(campaign, context)
             cls._expect_status(communication, "approved")
-            if campaign.approval_state != "approved":
+            if not cls._campaign_allows_communication(
+                session, communication, campaign
+            ):
                 raise HTTPException(status_code=409, detail="Campaign approval is no longer active")
         return cls.process_dispatched(communication_id) or cls.get(communication_id, context)
 
@@ -1016,14 +1040,26 @@ class CandidateCommunicationService:
                     )
                     .where(
                         RecruitmentCampaignRecord.approval_state == "approved",
-                        ~exists().where(
-                            RecruitmentCampaignExecutionRecord.campaign_id
-                            == RecruitmentCampaignRecord.id,
-                            RecruitmentCampaignExecutionRecord.organization_id
-                            == RecruitmentCampaignRecord.organization_id,
-                            RecruitmentCampaignExecutionRecord.workflow_type
-                            == CAMPAIGN_LIFECYCLE_WORKFLOW,
-                            RecruitmentCampaignExecutionRecord.status == "completed",
+                        or_(
+                            RecruitmentCampaignRecord.lifecycle_state == "active",
+                            and_(
+                                RecruitmentCampaignRecord.lifecycle_state
+                                == "completed",
+                                cls._outcome_communication_clause(),
+                            ),
+                        ),
+                        or_(
+                            cls._outcome_communication_clause(),
+                            ~exists().where(
+                                RecruitmentCampaignExecutionRecord.campaign_id
+                                == RecruitmentCampaignRecord.id,
+                                RecruitmentCampaignExecutionRecord.organization_id
+                                == RecruitmentCampaignRecord.organization_id,
+                                RecruitmentCampaignExecutionRecord.workflow_type
+                                == CAMPAIGN_LIFECYCLE_WORKFLOW,
+                                RecruitmentCampaignExecutionRecord.status
+                                == "completed",
+                            ),
                         ),
                         or_(
                             CandidateCommunicationRecord.status == "approved",
@@ -1040,8 +1076,13 @@ class CandidateCommunicationService:
                 if not cls._campaign_target_achieved(session, communication_id)
             ]
 
-    @staticmethod
-    def _campaign_target_achieved(session, communication_id: str) -> bool:
+    @classmethod
+    def _campaign_target_achieved(cls, session, communication_id: str) -> bool:
+        communication = session.get(CandidateCommunicationRecord, communication_id)
+        if communication is not None and cls._is_outcome_communication(
+            session, communication
+        ):
+            return False
         campaign = session.execute(
             select(RecruitmentCampaignRecord)
             .join(
@@ -1129,21 +1170,18 @@ class CandidateCommunicationService:
                         CandidateCommunicationRecord.status == "approved",
                         retry_due,
                     ),
-                    exists().where(
-                        RecruitmentCampaignRecord.id
-                        == CandidateCommunicationRecord.campaign_id,
-                        RecruitmentCampaignRecord.organization_id
-                        == CandidateCommunicationRecord.organization_id,
-                        RecruitmentCampaignRecord.approval_state == "approved",
-                    ),
-                    ~exists().where(
-                        RecruitmentCampaignExecutionRecord.campaign_id
-                        == CandidateCommunicationRecord.campaign_id,
-                        RecruitmentCampaignExecutionRecord.organization_id
-                        == CandidateCommunicationRecord.organization_id,
-                        RecruitmentCampaignExecutionRecord.workflow_type
-                        == CAMPAIGN_LIFECYCLE_WORKFLOW,
-                        RecruitmentCampaignExecutionRecord.status == "completed",
+                    cls._campaign_communication_allowed_clause(),
+                    or_(
+                        cls._outcome_communication_clause(),
+                        ~exists().where(
+                            RecruitmentCampaignExecutionRecord.campaign_id
+                            == CandidateCommunicationRecord.campaign_id,
+                            RecruitmentCampaignExecutionRecord.organization_id
+                            == CandidateCommunicationRecord.organization_id,
+                            RecruitmentCampaignExecutionRecord.workflow_type
+                            == CAMPAIGN_LIFECYCLE_WORKFLOW,
+                            RecruitmentCampaignExecutionRecord.status == "completed",
+                        ),
                     ),
                     ~exists().where(
                         RecruitmentCampaignWorkerControlRecord.id
@@ -1379,7 +1417,7 @@ class CandidateCommunicationService:
                 return None
             campaign_approved = cls._campaign_still_approved(session, communication)
             communication.status = "sent"
-            communication.delivery_status = "sent"
+            communication.delivery_status = "accepted"
             communication.provider_name = cls._safe_provider_name(result.provider_name)
             communication.provider_reference = cls._safe_provider_reference(
                 result.provider_message_id
@@ -1543,43 +1581,126 @@ class CandidateCommunicationService:
         ).scalar_one_or_none()
 
     @staticmethod
-    def _campaign_still_approved(session, communication) -> bool:
+    def _outcome_communication_clause():
+        return exists().where(
+            RecruitmentCampaignHiringOutcomeRecord.id
+            == func.substr(CandidateCommunicationRecord.idempotency_key, 9),
+            RecruitmentCampaignHiringOutcomeRecord.organization_id
+            == CandidateCommunicationRecord.organization_id,
+            RecruitmentCampaignHiringOutcomeRecord.campaign_id
+            == CandidateCommunicationRecord.campaign_id,
+            RecruitmentCampaignHiringOutcomeRecord.application_id
+            == CandidateCommunicationRecord.application_id,
+        )
+
+    @classmethod
+    def _campaign_communication_allowed_clause(cls):
+        return exists().where(
+            RecruitmentCampaignRecord.id
+            == CandidateCommunicationRecord.campaign_id,
+            RecruitmentCampaignRecord.organization_id
+            == CandidateCommunicationRecord.organization_id,
+            RecruitmentCampaignRecord.approval_state == "approved",
+            or_(
+                RecruitmentCampaignRecord.lifecycle_state == "active",
+                and_(
+                    RecruitmentCampaignRecord.lifecycle_state == "completed",
+                    cls._outcome_communication_clause(),
+                ),
+            ),
+        )
+
+    @classmethod
+    def _is_outcome_communication(cls, session, communication) -> bool:
+        if not communication.idempotency_key.startswith("outcome:"):
+            return False
+        outcome_id = communication.idempotency_key.removeprefix("outcome:")
         return (
             session.execute(
-                select(RecruitmentCampaignRecord.id).where(
-                    RecruitmentCampaignRecord.id == communication.campaign_id,
-                    RecruitmentCampaignRecord.organization_id
+                select(RecruitmentCampaignHiringOutcomeRecord.id).where(
+                    RecruitmentCampaignHiringOutcomeRecord.id == outcome_id,
+                    RecruitmentCampaignHiringOutcomeRecord.organization_id
                     == communication.organization_id,
-                    RecruitmentCampaignRecord.approval_state == "approved",
+                    RecruitmentCampaignHiringOutcomeRecord.campaign_id
+                    == communication.campaign_id,
+                    RecruitmentCampaignHiringOutcomeRecord.application_id
+                    == communication.application_id,
                 )
             ).scalar_one_or_none()
             is not None
         )
 
-    @staticmethod
-    def _delivery_scope_valid(session, communication) -> bool:
-        return (
-            session.execute(
-                select(RecruitmentApplicationRecord.id)
-                .join(
-                    CandidateRecord,
-                    and_(
-                        CandidateRecord.id
-                        == RecruitmentApplicationRecord.candidate_id,
-                        CandidateRecord.organization_id
-                        == RecruitmentApplicationRecord.organization_id,
-                    ),
-                )
-                .where(
-                    RecruitmentApplicationRecord.id == communication.application_id,
-                    RecruitmentApplicationRecord.organization_id
-                    == communication.organization_id,
-                    RecruitmentApplicationRecord.campaign_id == communication.campaign_id,
-                    CandidateRecord.email == communication.recipient_email,
-                )
-            ).scalar_one_or_none()
-            is not None
+    @classmethod
+    def _campaign_allows_communication(
+        cls, session, communication, campaign
+    ) -> bool:
+        if campaign.approval_state != "approved":
+            return False
+        return campaign.lifecycle_state == "active" or (
+            campaign.lifecycle_state == "completed"
+            and cls._is_outcome_communication(session, communication)
         )
+
+    @classmethod
+    def _campaign_still_approved(cls, session, communication) -> bool:
+        campaign = session.execute(
+            select(RecruitmentCampaignRecord).where(
+                RecruitmentCampaignRecord.id == communication.campaign_id,
+                RecruitmentCampaignRecord.organization_id
+                == communication.organization_id,
+            )
+        ).scalar_one_or_none()
+        return campaign is not None and cls._campaign_allows_communication(
+            session, communication, campaign
+        )
+
+    @classmethod
+    def _delivery_scope_valid(cls, session, communication) -> bool:
+        completed_outcome_allowed = cls._is_outcome_communication(
+            session, communication
+        )
+        application = session.execute(
+            select(RecruitmentApplicationRecord)
+            .join(
+                CandidateRecord,
+                and_(
+                    CandidateRecord.id
+                    == RecruitmentApplicationRecord.candidate_id,
+                    CandidateRecord.organization_id
+                    == RecruitmentApplicationRecord.organization_id,
+                ),
+            )
+            .join(
+                RecruitmentCampaignRecord,
+                and_(
+                    RecruitmentCampaignRecord.id
+                    == RecruitmentApplicationRecord.campaign_id,
+                    RecruitmentCampaignRecord.organization_id
+                    == RecruitmentApplicationRecord.organization_id,
+                ),
+            )
+            .where(
+                RecruitmentApplicationRecord.id == communication.application_id,
+                RecruitmentApplicationRecord.organization_id
+                == communication.organization_id,
+                RecruitmentApplicationRecord.campaign_id == communication.campaign_id,
+                RecruitmentApplicationRecord.status.notin_((
+                    "withdrawn",
+                    "cancelled",
+                    "failed",
+                )),
+                CandidateRecord.email == communication.recipient_email,
+                RecruitmentCampaignRecord.approval_state == "approved",
+                or_(
+                    RecruitmentCampaignRecord.lifecycle_state == "active",
+                    and_(
+                        RecruitmentCampaignRecord.lifecycle_state == "completed",
+                        completed_outcome_allowed,
+                    ),
+                ),
+            )
+        ).scalar_one_or_none()
+        return application is not None
 
     @classmethod
     def _normalize_provider_result(cls, result: object) -> EmailDeliveryResult:
@@ -1689,7 +1810,9 @@ class CandidateCommunicationService:
             )
             RecruitmentCampaignService._assert_authorized(campaign, context)
             cls._expect_status(communication, expected)
-            if target == "awaiting_approval" and campaign.approval_state != "approved":
+            if target == "awaiting_approval" and not cls._campaign_allows_communication(
+                session, communication, campaign
+            ):
                 raise HTTPException(status_code=409, detail="Campaign approval is no longer active")
             prior = communication.status
             allowed = {expected} if isinstance(expected, str) else expected
@@ -1707,12 +1830,20 @@ class CandidateCommunicationService:
                 )
             if target == "awaiting_approval":
                 conditions.append(
-                    exists().where(
-                        RecruitmentCampaignRecord.id
-                        == CandidateCommunicationRecord.campaign_id,
-                        RecruitmentCampaignRecord.organization_id
-                        == CandidateCommunicationRecord.organization_id,
-                        RecruitmentCampaignRecord.approval_state == "approved",
+                    cls._campaign_communication_allowed_clause()
+                )
+                conditions.append(
+                    or_(
+                        cls._outcome_communication_clause(),
+                        ~exists().where(
+                            RecruitmentCampaignExecutionRecord.campaign_id
+                            == CandidateCommunicationRecord.campaign_id,
+                            RecruitmentCampaignExecutionRecord.organization_id
+                            == CandidateCommunicationRecord.organization_id,
+                            RecruitmentCampaignExecutionRecord.workflow_type
+                            == CAMPAIGN_LIFECYCLE_WORKFLOW,
+                            RecruitmentCampaignExecutionRecord.status == "completed",
+                        ),
                     )
                 )
             now = datetime.now(UTC)
@@ -1750,21 +1881,35 @@ class CandidateCommunicationService:
             )
 
     @staticmethod
-    def _load_target(session, application_id: str, context: TenantContext):
+    def _load_target(
+        session,
+        application_id: str,
+        context: TenantContext,
+        *,
+        for_update: bool = False,
+    ):
+        application_filter = (
+            RecruitmentApplicationRecord.id == application_id,
+            RecruitmentApplicationRecord.organization_id == context.organization_id,
+        )
         application = session.execute(
-            select(RecruitmentApplicationRecord).where(
-                RecruitmentApplicationRecord.id == application_id,
-                RecruitmentApplicationRecord.organization_id == context.organization_id,
-            )
+            select(RecruitmentApplicationRecord).where(*application_filter)
         ).scalar_one_or_none()
         if application is None:
             raise HTTPException(status_code=404, detail="Application not found")
-        campaign = session.execute(
-            select(RecruitmentCampaignRecord).where(
-                RecruitmentCampaignRecord.id == application.campaign_id,
-                RecruitmentCampaignRecord.organization_id == context.organization_id,
-            )
-        ).scalar_one_or_none()
+        campaign_query = select(RecruitmentCampaignRecord).where(
+            RecruitmentCampaignRecord.id == application.campaign_id,
+            RecruitmentCampaignRecord.organization_id == context.organization_id,
+        )
+        if for_update:
+            campaign_query = campaign_query.with_for_update()
+        campaign = session.execute(campaign_query).scalar_one_or_none()
+        if for_update:
+            application = session.execute(
+                select(RecruitmentApplicationRecord)
+                .where(*application_filter)
+                .with_for_update()
+            ).scalar_one_or_none()
         candidate = session.execute(
             select(CandidateRecord).where(
                 CandidateRecord.id == application.candidate_id,
@@ -1776,22 +1921,36 @@ class CandidateCommunicationService:
         return application, campaign, candidate
 
     @staticmethod
-    def _load_communication(session, communication_id: str, context: TenantContext):
+    def _load_communication(
+        session,
+        communication_id: str,
+        context: TenantContext,
+        *,
+        for_update: bool = False,
+    ):
+        communication_query = select(CandidateCommunicationRecord).where(
+            CandidateCommunicationRecord.id == communication_id,
+            CandidateCommunicationRecord.organization_id == context.organization_id,
+        )
         communication = session.execute(
-            select(CandidateCommunicationRecord).where(
-                CandidateCommunicationRecord.id == communication_id,
-                CandidateCommunicationRecord.organization_id == context.organization_id,
-            )
+            communication_query
         ).scalar_one_or_none()
         if communication is None:
             raise HTTPException(status_code=404, detail="Communication not found")
-        campaign = session.execute(
-            select(RecruitmentCampaignRecord).where(
-                RecruitmentCampaignRecord.id == communication.campaign_id,
-                RecruitmentCampaignRecord.organization_id == context.organization_id,
-            )
-        ).scalar_one_or_none()
+        campaign_query = select(RecruitmentCampaignRecord).where(
+            RecruitmentCampaignRecord.id == communication.campaign_id,
+            RecruitmentCampaignRecord.organization_id == context.organization_id,
+        )
+        if for_update:
+            campaign_query = campaign_query.with_for_update()
+        campaign = session.execute(campaign_query).scalar_one_or_none()
+        if for_update:
+            communication = session.execute(
+                communication_query.with_for_update()
+            ).scalar_one_or_none()
         if campaign is None:
+            raise HTTPException(status_code=404, detail="Communication not found")
+        if communication is None:
             raise HTTPException(status_code=404, detail="Communication not found")
         return communication, campaign
 

@@ -25,6 +25,7 @@ from services.database import (
     SessionLocal,
 )
 from services.email_provider import EmailDeliveryResult
+from services.recruitment_campaign_service import RecruitmentCampaignService
 from services.recruitment_campaign_worker import RecruitmentCampaignWorker
 from tests.unit.tenant_test_utils import (
     create_candidate_through_invitation,
@@ -535,7 +536,7 @@ def test_provider_acceptance_and_rejection_are_distinct_and_redacted(
     )
     assert accepted is not None
     assert accepted.status == "sent"
-    assert accepted.delivery_status == "sent"
+    assert accepted.delivery_status == "accepted"
     assert accepted.sent_at is not None
     with SessionLocal() as session:
         events = session.execute(
@@ -695,7 +696,7 @@ def test_stable_provider_key_survives_retry_and_preflight_blocks_delivery(
     assert calls == 0
 
 
-def test_provider_acceptance_is_preserved_if_campaign_approval_is_revoked_mid_call(
+def test_provider_acceptance_is_preserved_if_campaign_is_cancelled_mid_call(
     client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     tenant, _, _, _, application_id = create_screened_application(
@@ -712,11 +713,30 @@ def test_provider_acceptance_is_preserved_if_campaign_approval_is_revoked_mid_ca
                     CandidateCommunicationRecord, communication_id
                 )
                 assert communication is not None
-                campaign = session.get(
-                    RecruitmentCampaignRecord, communication.campaign_id
+                campaign_id = communication.campaign_id
+            cancelled = client.post(
+                f"/api/v1/recruitment-campaigns/{campaign_id}/lifecycle",
+                json={
+                    "action": "cancel",
+                    "idempotency_key": "cancel-during-provider-call",
+                    "reason": "Synthetic cancellation during provider dispatch.",
+                },
+                headers=tenant_headers(
+                    tenant.org_admin_headers, tenant.organization_id
+                ),
+            )
+            assert cancelled.status_code == 200, cancelled.text
+            for _ in range(8):
+                RecruitmentCampaignService.process_cancellation_once(limit=1)
+            with SessionLocal() as session:
+                campaign = session.get(RecruitmentCampaignRecord, campaign_id)
+                communication = session.get(
+                    CandidateCommunicationRecord, communication_id
                 )
                 assert campaign is not None
-                campaign.approval_state = "rejected"
+                assert communication is not None
+                assert campaign.cancellation_propagation_phase == "communications"
+                assert communication.status == "sending"
             return EmailDeliveryResult(
                 outcome="accepted",
                 provider_name="offline_test_double",
@@ -728,7 +748,7 @@ def test_provider_acceptance_is_preserved_if_campaign_approval_is_revoked_mid_ca
     )
     assert delivered is not None
     assert delivered.status == "sent"
-    assert delivered.delivery_status == "sent"
+    assert delivered.delivery_status == "accepted"
     with SessionLocal() as session:
         audit_actions = session.execute(
             select(AccessAuditRecord.action).where(
@@ -739,6 +759,53 @@ def test_provider_acceptance_is_preserved_if_campaign_approval_is_revoked_mid_ca
             "candidate_communication_provider_accepted_after_campaign_revocation"
             in audit_actions
         )
+
+
+def test_campaign_cancellation_after_communication_claim_blocks_provider_call(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    tenant, _, _, campaign_id, application_id = create_screened_application(
+        client, tmp_path, monkeypatch
+    )
+    communication_id = approve_communication(
+        client, tenant, application_id, "communication-cancelled-after-claim"
+    )
+    provider_calls = 0
+
+    def cancel_during_preflight(cls, session, communication):
+        response = client.post(
+            f"/api/v1/recruitment-campaigns/{campaign_id}/lifecycle",
+            json={
+                "action": "cancel",
+                "idempotency_key": "cancel-after-communication-claim",
+                "reason": "Synthetic cancellation before provider invocation.",
+            },
+            headers=tenant_headers(tenant.org_admin_headers, tenant.organization_id),
+        )
+        assert response.status_code == 200, response.text
+        return False
+
+    monkeypatch.setattr(
+        CandidateCommunicationService,
+        "_campaign_still_approved",
+        classmethod(cancel_during_preflight),
+    )
+
+    class MustNotDeliver:
+        def deliver(self, request):
+            nonlocal provider_calls
+            provider_calls += 1
+            raise AssertionError("cancelled campaign reached provider")
+
+    result = CandidateCommunicationService.process_dispatched(
+        communication_id, MustNotDeliver()
+    )
+    assert result is not None and result.status == "cancelled"
+    assert provider_calls == 0
+    with SessionLocal() as session:
+        communication = session.get(CandidateCommunicationRecord, communication_id)
+        assert communication is not None
+        assert communication.status == "cancelled"
 
 
 def test_edit_reject_immutable_approval_history_and_candidate_response(
